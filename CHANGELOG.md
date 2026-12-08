@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased (local patch)
+
+### Changed
+
+- The index refreshes on demand instead of every 5 minutes. With `sync.interval` unset there is no
+  timer; `session_search`, `session_list` and `session_read` refresh first when the last successful
+  sync started at least `sync.staleAfter` ms ago (new key, default 60000). One refresh runs at a
+  time; a tool call waits at most 10 s for it. An explicit `sync.interval > 0` keeps the timer,
+  and `-1` still disables automatic sync.
+
+### Fixed
+
+- A sync with no changes no longer reads the whole FTS table. The change check reads the new
+  `session_meta` table (filled once from the FTS rows on first use) and reads a session header only
+  for a new or changed path. On a copy of a 183 MiB index with 2,383 sessions, a no-change sync in a fresh process read
+  596 KiB instead of 166 MiB (`/proc/self/io` rchar), and 0 KiB on later syncs in the same process.
+- `size()` counts the FTS5 docsize shadow table instead of the content rows, so the count in every
+  `session_search` and `session_list` answer no longer reads the whole DB.
+- Sessions with no user message are remembered in `session_meta`, so an unchanged one is no longer
+  reparsed on every sync.
+
 ## 1.6.1
 
 ### Fixed

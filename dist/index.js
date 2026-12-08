@@ -5,7 +5,8 @@ import { Type } from "typebox";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
-var DEFAULT_SYNC_INTERVAL_MS = 5 * 60 * 1e3;
+var DEFAULT_STALE_AFTER_MS = 60 * 1e3;
+var ON_DEMAND_WAIT_MS = 10 * 1e3;
 var DEFAULT_INITIAL_DELAY_MS = 0;
 function globalConfigDir() {
   return join(homedir(), ".pi", "session-search");
@@ -67,11 +68,13 @@ function loadConfig(cwd) {
   }
   const rawInterval = file.sync?.interval;
   const rawInitialDelay = file.sync?.initialDelay;
+  const rawStaleAfter = file.sync?.staleAfter;
   const rawDisableForChild = file.sync?.disableForChild;
   let syncCfg;
   const syncFields = {};
   if (typeof rawInterval === "number") syncFields.interval = rawInterval;
   if (typeof rawInitialDelay === "number") syncFields.initialDelay = rawInitialDelay;
+  if (typeof rawStaleAfter === "number") syncFields.staleAfter = rawStaleAfter;
   if (typeof rawDisableForChild === "boolean") syncFields.disableForChild = rawDisableForChild;
   if (Object.keys(syncFields).length > 0) syncCfg = syncFields;
   return {
@@ -620,11 +623,173 @@ function fts5ErrorMessage() {
   return `SQLite FTS5 is not available in this Node runtime. pi-session-search requires Node 22.19+ or 24+ (where node:sqlite ships with FTS5 compiled in). Current: Node ${process.versions.node}. Upgrade Node and restart pi.`;
 }
 
+// src/session-meta.ts
+var MAX_RECONCILE_PASSES = 3;
+function createMetaTable(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_meta (
+      id TEXT PRIMARY KEY NOT NULL,
+      file TEXT NOT NULL,
+      archived INTEGER NOT NULL,
+      mtimeMs REAL NOT NULL,
+      sizeBytes INTEGER NOT NULL,
+      ftsRowid INTEGER,
+      ftsDocsize BLOB
+    )
+  `);
+}
+function dropMetaTable(db) {
+  db.exec("DROP TABLE IF EXISTS session_meta");
+}
+var SessionMeta = class {
+  constructor(db) {
+    this.db = db;
+  }
+  db;
+  readAll() {
+    const rows = this.db.prepare("SELECT id, file, archived, mtimeMs, sizeBytes, ftsRowid, ftsDocsize FROM session_meta").all();
+    const out = /* @__PURE__ */ new Map();
+    for (const r of rows) {
+      out.set(String(r.id), {
+        id: String(r.id),
+        file: String(r.file),
+        archived: Number(r.archived) === 1,
+        mtimeMs: Number(r.mtimeMs),
+        sizeBytes: Number(r.sizeBytes),
+        ftsRowid: r.ftsRowid === null ? null : Number(r.ftsRowid),
+        ftsDocsize: r.ftsDocsize === null ? null : hex(r.ftsDocsize)
+      });
+    }
+    return out;
+  }
+  upsert(row) {
+    this.db.prepare(
+      `INSERT OR REPLACE INTO session_meta (id, file, archived, mtimeMs, sizeBytes, ftsRowid, ftsDocsize)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      row.id,
+      row.file,
+      row.archived ? 1 : 0,
+      row.mtimeMs,
+      row.sizeBytes,
+      row.ftsRowid,
+      row.ftsDocsize === null ? null : Buffer.from(row.ftsDocsize, "hex")
+    );
+  }
+  /** Hex docsize of one FTS row (a primary-key lookup); null if the row is gone. */
+  docsizeOf(rowid) {
+    const r = this.db.prepare("SELECT sz FROM sessions_docsize WHERE id = ?").get(rowid);
+    return r ? hex(r.sz) : null;
+  }
+  delete(id) {
+    this.db.prepare("DELETE FROM session_meta WHERE id = ?").run(id);
+  }
+  clear() {
+    this.db.exec("DELETE FROM session_meta");
+  }
+  /** rowid → hex docsize of every FTS row, from the docsize shadow table (one small row each). */
+  ftsDocsizes() {
+    const rows = this.db.prepare("SELECT id, sz FROM sessions_docsize").all();
+    return new Map(rows.map((r) => [Number(r.id), hex(r.sz)]));
+  }
+  /** True when every FTS row is recorded in session_meta and nothing more. */
+  matchesFts() {
+    this.db.exec("BEGIN");
+    try {
+      return diff(this.ftsDocsizes(), this.readAll()).inSync;
+    } finally {
+      this.db.exec("COMMIT");
+    }
+  }
+  /**
+   * Bring session_meta in line with the FTS rows. Cheap when they already
+   * match (two small reads, no write lock). Otherwise, under the write lock:
+   * drop meta rows whose FTS row is gone or rewritten, and read the metadata
+   * of each FTS row meta does not know (by rowid, so only those rows are
+   * read). Two FTS rows for one id are deduplicated. Returns how many FTS
+   * rows it read.
+   */
+  reconcile(dropDuplicates) {
+    let ftsRowsRead = 0;
+    let deduped = false;
+    if (this.matchesFts()) return { ftsRowsRead, deduped };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const byRowid = this.db.prepare(
+        "SELECT rowid, id, file, archived, mtimeMs, sizeBytes FROM sessions WHERE rowid = ?"
+      );
+      const dropStale = this.db.prepare("DELETE FROM session_meta WHERE id = ? AND ftsRowid = ?");
+      for (let pass = 0; pass < MAX_RECONCILE_PASSES; pass++) {
+        const meta = this.readAll();
+        const fts = this.ftsDocsizes();
+        const d = diff(fts, meta);
+        if (d.inSync) break;
+        for (const m of d.missing) {
+          dropStale.run(m.id, m.ftsRowid);
+          meta.delete(m.id);
+        }
+        let duplicate = false;
+        for (const rowid of d.extra) {
+          const r = byRowid.get(rowid);
+          ftsRowsRead++;
+          if (!r) continue;
+          const id = String(r.id);
+          const known = meta.get(id);
+          if (known && known.ftsRowid !== null) {
+            duplicate = true;
+            continue;
+          }
+          const row = {
+            id,
+            file: String(r.file),
+            archived: Number(r.archived) === 1,
+            mtimeMs: Number(r.mtimeMs),
+            sizeBytes: Number(r.sizeBytes ?? 0),
+            ftsRowid: rowid,
+            ftsDocsize: fts.get(rowid) ?? null
+          };
+          this.upsert(row);
+          meta.set(id, row);
+        }
+        if (!duplicate) break;
+        dropDuplicates();
+        deduped = true;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return { ftsRowsRead, deduped };
+  }
+};
+function diff(fts, meta) {
+  const known = /* @__PURE__ */ new Set();
+  const missing = [];
+  for (const m of meta.values()) {
+    if (m.ftsRowid === null) continue;
+    if (fts.get(m.ftsRowid) === m.ftsDocsize) known.add(m.ftsRowid);
+    else missing.push(m);
+  }
+  const extra = [...fts.keys()].filter((r) => !known.has(r));
+  return { inSync: missing.length === 0 && extra.length === 0, missing, extra };
+}
+function hex(blob) {
+  return Buffer.from(blob).toString("hex");
+}
+
 // src/fts-index.ts
 var BUSY_TIMEOUT_MS = 5e3;
 var HEALED_USER_VERSION = 1;
 var FtsSessionIndex = class {
   db;
+  meta;
+  /**
+   * Session id of discovered files that have no session_meta row (no header,
+   * or a duplicate id), by path, so an unchanged one is not read every sync.
+   */
+  headerCache = /* @__PURE__ */ new Map();
+  stats = { headerReads: 0, ftsRowsRead: 0, ftsScans: 0 };
   dbPath;
   indexDir;
   extraSessionDirs;
@@ -652,6 +817,7 @@ var FtsSessionIndex = class {
     }
     if (!hasSizeBytes) {
       this.db.exec("DROP TABLE IF EXISTS sessions");
+      dropMetaTable(this.db);
     }
     this.db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS sessions USING fts5(
@@ -670,6 +836,8 @@ var FtsSessionIndex = class {
         tokenize='porter unicode61'
       );
     `);
+    createMetaTable(this.db);
+    this.meta = new SessionMeta(this.db);
     this.dropOldDuplicatesOnce();
   }
   /**
@@ -697,9 +865,14 @@ var FtsSessionIndex = class {
   }
   save() {
   }
+  /** Counted on the docsize shadow table (one small row per FTS row), not the content rows. */
   size() {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions").get();
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions_docsize").get();
     return Number(row?.n ?? 0);
+  }
+  /** What the last sync read to find the changes. */
+  lastSyncStats() {
+    return { ...this.stats };
   }
   async sync(onProgress, _onError) {
     try {
@@ -710,10 +883,17 @@ var FtsSessionIndex = class {
     }
   }
   async applyChanges(onProgress) {
+    const stats = { headerReads: 0, ftsRowsRead: 0, ftsScans: 0 };
+    this.stats = stats;
+    this.reconcileMeta(stats);
     const discovered = discoverSessionFiles(this.extraSessionDirs, this.extraArchiveDirs, this.sessionDir, this.archiveDir);
     let added = 0, updated = 0, removed = 0, moved = 0;
     const pause = createYielder();
+    const current = this.meta.readAll();
+    const currentByFile = /* @__PURE__ */ new Map();
+    for (const m of current.values()) currentByFile.set(m.file, m);
     const idToFile = /* @__PURE__ */ new Map();
+    const seenFiles = /* @__PURE__ */ new Set();
     for (const { file, archived } of discovered) {
       if (pause.due()) await pause.yield();
       let mtimeMs;
@@ -725,36 +905,21 @@ var FtsSessionIndex = class {
       } catch {
         continue;
       }
-      const id = readSessionId(file);
+      seenFiles.add(file);
+      const id = this.sessionIdOf(file, sizeBytes, currentByFile.get(file), stats);
       if (!id) continue;
       const existing = idToFile.get(id);
       if (!existing || mtimeMs > existing.mtimeMs) {
         idToFile.set(id, { file, archived, mtimeMs, sizeBytes });
       }
     }
-    const currentRows = this.db.prepare("SELECT id, file, mtimeMs, sizeBytes FROM sessions").all();
-    const currentIds = new Set(currentRows.map((r) => String(r.id)));
-    const currentById = /* @__PURE__ */ new Map();
-    for (const r of currentRows) {
-      currentById.set(String(r.id), {
-        file: String(r.file),
-        mtimeMs: Number(r.mtimeMs),
-        sizeBytes: Number(r.sizeBytes ?? 0)
-      });
+    for (const file of this.headerCache.keys()) {
+      if (!seenFiles.has(file)) this.headerCache.delete(file);
     }
-    const delStmt = this.db.prepare("DELETE FROM sessions WHERE id = ?");
-    this.db.exec("BEGIN");
-    for (const id of currentIds) {
-      if (!idToFile.has(id)) {
-        delStmt.run(id);
-        removed++;
-      }
-    }
-    this.db.exec("COMMIT");
     const toIngest = [];
     const movedUpdates = [];
     for (const [id, disc] of idToFile.entries()) {
-      const cur = currentById.get(id);
+      const cur = current.get(id);
       if (!cur) {
         toIngest.push({ id, ...disc });
       } else if (cur.sizeBytes !== disc.sizeBytes) {
@@ -763,19 +928,37 @@ var FtsSessionIndex = class {
         movedUpdates.push({ id, ...disc });
       }
     }
-    const moveStmt = this.db.prepare(
+    const moveByRowid = this.db.prepare(
+      "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ? WHERE rowid = ? AND id = ?"
+    );
+    const moveById = this.db.prepare(
       "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ? WHERE id = ?"
     );
-    for (const m of movedUpdates) {
-      moveStmt.run(m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes, m.id);
-      moved++;
+    this.db.exec("BEGIN");
+    for (const cur of current.values()) {
+      if (idToFile.has(cur.id)) continue;
+      this.deleteFtsRow(cur, stats);
+      this.meta.delete(cur.id);
+      if (cur.ftsRowid !== null) removed++;
     }
+    for (const m of movedUpdates) {
+      const cur = current.get(m.id);
+      if (cur.ftsRowid !== null) {
+        const args = [m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes];
+        if (Number(moveByRowid.run(...args, cur.ftsRowid, m.id).changes) === 0) {
+          stats.ftsScans++;
+          moveById.run(...args, m.id);
+        }
+        moved++;
+      }
+      this.meta.upsert({ ...m, ftsRowid: cur.ftsRowid, ftsDocsize: cur.ftsDocsize });
+    }
+    this.db.exec("COMMIT");
     if (toIngest.length > 0) onProgress?.(`Indexing ${toIngest.length} sessions...`);
     const insertStmt = this.db.prepare(`
       INSERT INTO sessions (id, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, json, summary, name, content)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const replaceDel = this.db.prepare("DELETE FROM sessions WHERE id = ?");
     this.db.exec("BEGIN");
     let done = 0;
     for (const item of toIngest) {
@@ -785,15 +968,21 @@ var FtsSessionIndex = class {
         this.db.exec("BEGIN");
       }
       const session = parseSession(item.file, item.archived);
-      if (!session || session.userMessageCount === 0) {
+      if (!session) {
+        done++;
+        continue;
+      }
+      const cur = current.get(item.id);
+      const isUpdate = cur !== void 0 && cur.ftsRowid !== null;
+      if (session.userMessageCount === 0) {
+        if (!isUpdate) this.meta.upsert({ ...item, ftsRowid: null, ftsDocsize: null });
         done++;
         continue;
       }
       const content = buildContent(session);
       const summary = buildSummary(session);
-      const isUpdate = currentIds.has(item.id);
-      if (isUpdate) replaceDel.run(item.id);
-      insertStmt.run(
+      if (isUpdate) this.deleteFtsRow(cur, stats);
+      const { lastInsertRowid } = insertStmt.run(
         session.id,
         session.file,
         session.archived ? 1 : 0,
@@ -807,17 +996,61 @@ var FtsSessionIndex = class {
         session.name ?? "",
         content
       );
+      const ftsRowid = Number(lastInsertRowid);
+      this.meta.upsert({ ...item, id: session.id, ftsRowid, ftsDocsize: this.meta.docsizeOf(ftsRowid) });
       if (isUpdate) updated++;
       else added++;
       done++;
       if (done % 25 === 0) onProgress?.(`Indexed ${done}/${toIngest.length}...`);
     }
-    if (added > 0) dropDuplicateRows(this.db);
     this.db.exec("COMMIT");
+    if (added + updated > 0) this.reconcileMeta(stats);
     return { added, updated, removed, moved };
   }
+  /**
+   * A file's session id. Reuses the session_meta row (or the cached header)
+   * when the path and size are unchanged; reads the header otherwise.
+   */
+  sessionIdOf(file, sizeBytes, known, stats) {
+    if (known && known.sizeBytes === sizeBytes) return known.id;
+    const cached2 = this.headerCache.get(file);
+    if (cached2 && cached2.sizeBytes === sizeBytes) return cached2.id;
+    stats.headerReads++;
+    const id = readSessionId(file);
+    if (known) this.headerCache.delete(file);
+    else this.headerCache.set(file, { sizeBytes, id });
+    return id;
+  }
+  /**
+   * Delete a session's FTS row by its recorded rowid. The id check guards
+   * against a stale rowid an older release reused for another session; then
+   * it falls back to a scan by id.
+   */
+  deleteFtsRow(cur, stats) {
+    if (cur.ftsRowid === null) return;
+    const res = this.db.prepare("DELETE FROM sessions WHERE rowid = ? AND id = ?").run(cur.ftsRowid, cur.id);
+    if (Number(res.changes) > 0) return;
+    stats.ftsScans++;
+    this.db.prepare("DELETE FROM sessions WHERE id = ?").run(cur.id);
+  }
+  reconcileMeta(stats) {
+    const r = this.meta.reconcile(() => {
+      stats.ftsScans++;
+      dropDuplicateRows(this.db);
+    });
+    stats.ftsRowsRead += r.ftsRowsRead;
+  }
   async rebuild(onProgress, onError) {
-    this.db.exec("DELETE FROM sessions");
+    this.db.exec("BEGIN");
+    try {
+      this.db.exec("DELETE FROM sessions");
+      this.meta.clear();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
+    this.headerCache.clear();
     await this.sync(onProgress, onError);
   }
   async search(query, limit = 10, _signal, project) {
@@ -1615,6 +1848,63 @@ function summarizeArgs(args) {
   return parts.join(", ");
 }
 
+// src/refresher.ts
+var Refresher = class {
+  constructor(sync, now = Date.now) {
+    this.sync = sync;
+    this.now = now;
+  }
+  sync;
+  now;
+  inflight = null;
+  /** Start time of the last successful sync; null before the first one. */
+  lastSuccessAt = null;
+  /** Run a sync, or join the one in flight. */
+  run(callbacks) {
+    if (this.inflight) return this.inflight;
+    const startedAt = this.now();
+    const run = this.sync(callbacks).then((result) => {
+      this.lastSuccessAt = startedAt;
+      return result;
+    });
+    this.inflight = run;
+    run.then(
+      () => this.clear(run),
+      () => this.clear(run)
+    );
+    return run;
+  }
+  isStale(maxAgeMs) {
+    return this.lastSuccessAt === null || this.now() - this.lastSuccessAt >= maxAgeMs;
+  }
+  /**
+   * Refresh when the last successful sync is at least `maxAgeMs` old. Waits
+   * at most `waitCapMs`; on "timeout" the sync keeps running in the
+   * background and the caller answers from the index as it is.
+   */
+  async refreshIfStale(maxAgeMs, waitCapMs) {
+    if (!this.isStale(maxAgeMs)) return "fresh";
+    let timer;
+    const cap = new Promise((resolve2) => {
+      timer = setTimeout(() => resolve2("timeout"), waitCapMs);
+    });
+    try {
+      return await Promise.race([
+        this.run().then(
+          () => "refreshed",
+          () => "failed"
+        ),
+        cap
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  clear(run) {
+    if (this.inflight === run) this.inflight = null;
+  }
+};
+
 // src/index.ts
 import { existsSync as existsSync4 } from "node:fs";
 import { resolve } from "node:path";
@@ -1628,6 +1918,7 @@ function _setIndexWorkerEnabled(enabled, file = INDEX_WORKER_FILE) {
   indexWorkerFile = file;
 }
 var WARMING_NOTE = "Note: session index warming (initial sync still running), so results may be incomplete.";
+var REFRESH_PENDING_NOTE = "Note: session index refresh still running, so the newest sessions may be missing.";
 function withReloadHint(cause) {
   return `${cause.replace(/\.$/, "")}. Run /reload to restart indexing.`;
 }
@@ -1635,13 +1926,15 @@ function textResult(text, details = {}) {
   return { content: [{ type: "text", text }], details };
 }
 function resolveSyncAction(rawInterval) {
-  if (rawInterval === void 0)
-    return { disabled: false, intervalMs: DEFAULT_SYNC_INTERVAL_MS };
-  if (rawInterval === -1) return { disabled: true };
-  if (rawInterval <= 0) {
-    return { disabled: false, intervalMs: DEFAULT_SYNC_INTERVAL_MS, fallback: true };
-  }
-  return { disabled: false, intervalMs: rawInterval };
+  if (rawInterval === void 0) return { mode: "on-demand" };
+  if (rawInterval === -1) return { mode: "disabled" };
+  if (rawInterval <= 0) return { mode: "on-demand", fallback: true };
+  return { mode: "timer", intervalMs: rawInterval };
+}
+function resolveStaleAfter(raw) {
+  if (raw === void 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS };
+  if (raw < 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS, fallback: true };
+  return { staleAfterMs: raw };
 }
 function resolveInitialSyncAction(rawDelay) {
   if (rawDelay === void 0)
@@ -1665,6 +1958,9 @@ function index_default(pi) {
   let currentConfig = null;
   let syncTimer = null;
   let sessionCwd;
+  let refresher = null;
+  let syncMode = "on-demand";
+  let staleAfterMs = DEFAULT_STALE_AFTER_MS;
   const pendingTimers = /* @__PURE__ */ new Set();
   let shuttingDown = false;
   function scheduleTimer(fn, ms) {
@@ -1679,13 +1975,19 @@ function index_default(pi) {
     pendingTimers.add(handle);
     return handle;
   }
-  let effectiveSyncIntervalMs = DEFAULT_SYNC_INTERVAL_MS;
   function usableIndex() {
     if (indexState === "failed") return `Session index unavailable: ${indexError}`;
     if (!sessionIndex || indexState === "off" || indexState === "loading") {
       return "Session index warming (loading the saved index). Try again in a moment.";
     }
     return sessionIndex;
+  }
+  async function refreshBeforeAnswer() {
+    if (syncMode !== "on-demand" || !refresher || indexState !== "ready") return "";
+    const outcome = await refresher.refreshIfStale(staleAfterMs, ON_DEMAND_WAIT_MS);
+    return outcome === "timeout" ? `${REFRESH_PENDING_NOTE}
+
+` : "";
   }
   async function injectPrimer(index, ctx) {
     try {
@@ -1733,10 +2035,17 @@ ${lines.join("\n")}
       ctx.ui.notify(`session-search: ${err.message}`, "warning");
     }
     let syncAction = resolveSyncAction(currentConfig?.sync?.interval);
-    effectiveSyncIntervalMs = syncAction.intervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
+    const staleAction = resolveStaleAfter(currentConfig?.sync?.staleAfter);
+    staleAfterMs = staleAction.staleAfterMs;
+    if (staleAction.fallback) {
+      ctx.ui.notify(
+        `session-search: invalid sync.staleAfter, falling back to ${DEFAULT_STALE_AFTER_MS / 1e3}s`,
+        "warning"
+      );
+    }
     let initialAction = resolveInitialSyncAction(currentConfig?.sync?.initialDelay);
     if (currentConfig?.sync?.disableForChild && isChildProcess()) {
-      syncAction = { disabled: true };
+      syncAction = { mode: "disabled" };
       initialAction = { skip: true };
       ctx.ui.notify("session-search: sync auto-disabled (child process detected)", "info");
     }
@@ -1784,6 +2093,8 @@ ${lines.join("\n")}
         ctx
       );
       sessionIndex = index;
+      const sync = new Refresher((callbacks) => index.sync(callbacks));
+      refresher = sync;
       await new Promise((r) => setImmediate(r));
       if (shuttingDown) return;
       await index.load();
@@ -1793,7 +2104,7 @@ ${lines.join("\n")}
         await injectPrimer(index, ctx);
       }
       if (shuttingDown) return;
-      scheduleSyncs(index, ctx, syncAction, initialAction);
+      scheduleSyncs(index, sync, ctx, syncAction, initialAction);
     } catch (err) {
       if (indexState !== "failed") {
         indexState = "failed";
@@ -1803,9 +2114,10 @@ ${lines.join("\n")}
       void sessionIndex?.close().catch(() => {
       });
       sessionIndex = null;
+      refresher = null;
     }
   }
-  function scheduleSyncs(index, ctx, syncAction, initialAction) {
+  function scheduleSyncs(index, sync, ctx, syncAction, initialAction) {
     const initAction = initialAction ?? resolveInitialSyncAction(DEFAULT_INITIAL_DELAY_MS);
     if (initAction.skip) {
       indexState = "ready";
@@ -1823,7 +2135,7 @@ ${lines.join("\n")}
       const SYNC_TIMEOUT_MS = 6e5;
       const delayMs = initAction.delayMs ?? DEFAULT_INITIAL_DELAY_MS;
       const runSync = () => Promise.race([
-        index.sync({
+        sync.run({
           onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
           onError: notifySyncError(ctx)
         }),
@@ -1861,21 +2173,24 @@ ${lines.join("\n")}
       if (delayMs > 0) scheduleTimer(() => void initialSync(), delayMs);
       else setImmediate(() => void initialSync());
     }
-    const action = syncAction ?? resolveSyncAction(effectiveSyncIntervalMs);
-    if (action.disabled) {
-      ctx.ui.notify("session-search: auto-sync disabled (set sync.interval > 0 to re-enable)", "info");
-    } else if (action.fallback) {
+    const action = syncAction ?? resolveSyncAction(void 0);
+    syncMode = action.mode;
+    if (action.mode === "disabled") {
       ctx.ui.notify(
-        `session-search: invalid sync.interval, falling back to ${DEFAULT_SYNC_INTERVAL_MS / 1e3}s`,
+        "session-search: auto-sync disabled (remove sync.interval for on-demand refresh, or set it > 0 for a timer)",
+        "info"
+      );
+    } else if (action.mode === "on-demand" && action.fallback) {
+      ctx.ui.notify(
+        "session-search: invalid sync.interval, falling back to on-demand refresh",
         "warning"
       );
-      effectiveSyncIntervalMs = DEFAULT_SYNC_INTERVAL_MS;
     }
-    if (!action.disabled && effectiveSyncIntervalMs > 0) {
+    if (action.mode === "timer") {
       syncTimer = setInterval(async () => {
         if (shuttingDown || indexState === "failed") return;
         try {
-          const result = await index.sync();
+          const result = await sync.run();
           if (shuttingDown) return;
           const changes = formatChanges(result);
           if (changes) {
@@ -1887,7 +2202,7 @@ ${lines.join("\n")}
           }
         } catch {
         }
-      }, effectiveSyncIntervalMs);
+      }, action.intervalMs);
     }
   }
   pi.on("session_shutdown", async () => {
@@ -1902,6 +2217,7 @@ ${lines.join("\n")}
     pendingTimers.clear();
     const index = sessionIndex;
     sessionIndex = null;
+    refresher = null;
     await index?.close().catch(() => {
     });
   });
@@ -2035,12 +2351,12 @@ ${lines.join("\n")}
     description: "Force an immediate incremental re-sync of session index",
     handler: async (_args, ctx) => {
       const index = usableIndex();
-      if (typeof index === "string") {
-        ctx.ui.notify(index, "warning");
+      if (typeof index === "string" || !refresher) {
+        ctx.ui.notify(typeof index === "string" ? index : "Session index is not open.", "warning");
         return;
       }
       try {
-        const r = await index.sync({
+        const r = await refresher.run({
           onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
           onError: notifySyncError(ctx)
         });
@@ -2104,10 +2420,11 @@ ${lines.join("\n")}
     async execute(_toolCallId, params) {
       const index = usableIndex();
       if (typeof index === "string") return textResult(index);
+      const refreshNote = await refreshBeforeAnswer();
       const warming = indexState === "warming";
       const note = warming ? `${WARMING_NOTE}
 
-` : "";
+` : refreshNote;
       const limit = Math.min(params.limit ?? 10, 25);
       try {
         const indexSize = await index.size();
@@ -2177,10 +2494,11 @@ ${lines.join("\n")}
     async execute(_toolCallId, params) {
       const index = usableIndex();
       if (typeof index === "string") return textResult(index);
+      const refreshNote = await refreshBeforeAnswer();
       const warming = indexState === "warming";
       const note = warming ? `${WARMING_NOTE}
 
-` : "";
+` : refreshNote;
       const indexSize = await index.size();
       if (indexSize === 0) {
         return textResult(
@@ -2245,13 +2563,15 @@ ${lines.join("\n")}
       if (!filePath.endsWith(".jsonl") && !filePath.includes("/")) {
         const index = usableIndex();
         if (typeof index === "string") return textResult(index);
+        const refreshNote = await refreshBeforeAnswer();
         const entry = await index.get(filePath);
         if (entry) {
           filePath = entry.session.file;
         } else {
-          const note = indexState === "warming" ? `
+          const pending = indexState === "warming" ? WARMING_NOTE : refreshNote.trim();
+          const note = pending ? `
 
-${WARMING_NOTE}` : "";
+${pending}` : "";
           return textResult(
             `Session not found: "${params.session}". Use session_search or session_list to find the session file path.${note}`
           );
@@ -2294,6 +2614,7 @@ export {
   parseSession,
   pathToSlug,
   resolveInitialSyncAction,
+  resolveStaleAfter,
   resolveSyncAction,
   slugToProject,
   toFtsQuery,

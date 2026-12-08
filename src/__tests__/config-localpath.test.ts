@@ -22,7 +22,7 @@ import {
   getIndexDir,
   loadConfig,
   saveConfig,
-  DEFAULT_SYNC_INTERVAL_MS,
+  DEFAULT_STALE_AFTER_MS,
   DEFAULT_INITIAL_DELAY_MS,
 } from "../config";
 
@@ -330,11 +330,19 @@ describe("config.localPath resolution", () => {
     assert.ok(cfg);
     assert.equal(cfg.sync?.interval, 0);
     // index.ts decides timer behaviour:
-    //   -1 → disabled, >0 → timer, <=0 (other than -1) → warning + default
+    //   -1 → disabled, >0 → timer, <=0 (other than -1) → warning + on-demand
   });
 
-  it("DEFAULT_SYNC_INTERVAL_MS is exported from config module", () => {
-    assert.equal(DEFAULT_SYNC_INTERVAL_MS, 5 * 60 * 1000);
+  it("DEFAULT_STALE_AFTER_MS is exported and defaults to 1 minute", () => {
+    assert.equal(DEFAULT_STALE_AFTER_MS, 60 * 1000);
+  });
+
+  it("loadConfig: reads staleAfter from nested sync node, ignores non-numbers", () => {
+    writeProjectSettings({ "pi-session-search": { localPath: tmpLocal } });
+    saveConfig({ sync: { staleAfter: 5000 } }, tmpProject);
+    assert.equal(loadConfig(tmpProject)?.sync?.staleAfter, 5000);
+    fs.writeFileSync(getConfigPath(tmpProject), JSON.stringify({ sync: { staleAfter: "soon" } }), "utf-8");
+    assert.equal(loadConfig(tmpProject)?.sync, undefined);
   });
 
   it("DEFAULT_INITIAL_DELAY_MS is exported and defaults to 0", () => {

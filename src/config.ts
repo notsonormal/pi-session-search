@@ -5,8 +5,14 @@ import type { EmbedderConfig } from "./embedder";
 
 // ─── Types ───────────────────────────────────────────────────────────
 
-/** Default interval (ms) between automatic session index re-syncs. */
-export const DEFAULT_SYNC_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+/**
+ * Default age (ms) after which the last successful sync counts as stale, so
+ * the next session_search / session_list / session_read refreshes first.
+ */
+export const DEFAULT_STALE_AFTER_MS = 60 * 1000;
+
+/** Longest a tool call waits for an on-demand refresh before it answers anyway. */
+export const ON_DEMAND_WAIT_MS = 10 * 1000;
 
 /** Default delay (ms) before the initial startup sync fires (0 = immediate). */
 export const DEFAULT_INITIAL_DELAY_MS = 0;
@@ -14,15 +20,28 @@ export const DEFAULT_INITIAL_DELAY_MS = 0;
 /** Sync behaviour configuration. Mirrors EmbedderConfig nesting pattern. */
 export interface SyncConfig {
   /**
-   * Interval (ms) between automatic session index re-syncs.
+   * Interval (ms) between periodic session index re-syncs.
    *
-   * - Positive value: sync fires every N milliseconds.
-   * - `-1`: disables periodic auto-sync entirely (initial startup sync still runs).
-   * - Any other non-positive value falls back to the default (5 min) with a warning.
+   * - Unset: no timer; the tools refresh on demand (see `staleAfter`).
+   * - Positive value: sync fires every N milliseconds, and the tools do not
+   *   refresh on demand.
+   * - `-1`: disables automatic sync entirely, periodic and on demand
+   *   (initial startup sync still runs).
+   * - Any other non-positive value falls back to the default (on demand) with a warning.
    *
-   * @default 300000 (5 minutes when sync node is absent)
+   * @default undefined (on-demand refresh)
    */
   interval?: number;
+  /**
+   * In on-demand mode (`interval` unset), session_search, session_list and
+   * session_read first refresh the index when the last successful sync
+   * started at least this many ms ago. A tool call waits at most 10 s for
+   * the refresh, then answers from the index as it is. `0` refreshes before
+   * every call. A negative value falls back to the default with a warning.
+   *
+   * @default 60000 (1 minute)
+   */
+  staleAfter?: number;
   /**
    * Delay (ms) before the initial startup sync fires after loading the index.
    *
@@ -102,8 +121,10 @@ export interface ConfigFile {
   archiveDir?: string;
   /** Nested sync settings. */
   sync?: {
-    /** Interval in ms; -1 disables auto-sync; other non-positive values fall back to default. */
+    /** Interval in ms; unset = on-demand refresh; -1 disables auto-sync; other non-positive values fall back to default. */
     interval?: number;
+    /** On-demand mode: refresh before a tool answers when the last sync is this many ms old. */
+    staleAfter?: number;
     /** Delay in ms before initial sync; 0 = immediate, -1 = skip entirely. */
     initialDelay?: number;
     /** Auto-disable sync when running as a subagent child or non-interactively. */
@@ -226,11 +247,13 @@ export function loadConfig(cwd?: string): Config | null {
 
   const rawInterval = file.sync?.interval;
   const rawInitialDelay = file.sync?.initialDelay;
+  const rawStaleAfter = file.sync?.staleAfter;
   const rawDisableForChild = file.sync?.disableForChild;
   let syncCfg: SyncConfig | undefined;
   const syncFields: SyncConfig = {};
   if (typeof rawInterval === "number") syncFields.interval = rawInterval;
   if (typeof rawInitialDelay === "number") syncFields.initialDelay = rawInitialDelay;
+  if (typeof rawStaleAfter === "number") syncFields.staleAfter = rawStaleAfter;
   if (typeof rawDisableForChild === "boolean") syncFields.disableForChild = rawDisableForChild;
   if (Object.keys(syncFields).length > 0) syncCfg = syncFields;
 

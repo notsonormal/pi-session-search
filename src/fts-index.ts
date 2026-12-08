@@ -6,10 +6,22 @@ import { discoverSessionFiles, parseSession, readSessionId } from "./parser";
 import type { SearchResult, ListFilters } from "./session-index";
 import { buildSummary, createYielder } from "./utils";
 import { assertFts5Available } from "./fts5-probe";
+import { SessionMeta, createMetaTable, dropMetaTable } from "./session-meta";
+import type { MetaRow } from "./session-meta";
 
 const BUSY_TIMEOUT_MS = 5000;
 /** PRAGMA user_version once load() has removed duplicates older releases left. */
 const HEALED_USER_VERSION = 1;
+
+/** What the last sync had to read to find the changes (for tests and diagnostics). */
+export interface SyncStats {
+  /** Session headers read from disk to learn a file's session id. */
+  headerReads: number;
+  /** FTS rows read by rowid to repair session_meta after another writer. */
+  ftsRowsRead: number;
+  /** Whole-table scans of the FTS table (stale-rowid fallbacks, dedupes). */
+  ftsScans: number;
+}
 
 /**
  * SQLite FTS5-backed session index. API-compatible with SessionIndex.
@@ -17,6 +29,13 @@ const HEALED_USER_VERSION = 1;
  */
 export class FtsSessionIndex {
   private db!: DatabaseSync;
+  private meta!: SessionMeta;
+  /**
+   * Session id of discovered files that have no session_meta row (no header,
+   * or a duplicate id), by path, so an unchanged one is not read every sync.
+   */
+  private headerCache = new Map<string, { sizeBytes: number; id: string | null }>();
+  private stats: SyncStats = { headerReads: 0, ftsRowsRead: 0, ftsScans: 0 };
   private dbPath: string;
   private indexDir: string;
   private extraSessionDirs: string[];
@@ -62,6 +81,7 @@ export class FtsSessionIndex {
     }
     if (!hasSizeBytes) {
       this.db.exec("DROP TABLE IF EXISTS sessions");
+      dropMetaTable(this.db);
     }
 
     this.db.exec(`
@@ -82,6 +102,12 @@ export class FtsSessionIndex {
       );
     `);
 
+    // Created empty on the first open of a DB written by an older release;
+    // the first sync fills it from the FTS rows (see SessionMeta.reconcile).
+    createMetaTable(this.db);
+    this.meta = new SessionMeta(this.db);
+
+    // Deletes FTS rows only; the next sync's reconcile drops their meta rows.
     this.dropOldDuplicatesOnce();
   }
 
@@ -111,9 +137,15 @@ export class FtsSessionIndex {
 
   save(): void { /* auto-persisted */ }
 
+  /** Counted on the docsize shadow table (one small row per FTS row), not the content rows. */
   size(): number {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as any;
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions_docsize").get() as any;
     return Number(row?.n ?? 0);
+  }
+
+  /** What the last sync read to find the changes. */
+  lastSyncStats(): SyncStats {
+    return { ...this.stats };
   }
 
   async sync(
@@ -133,13 +165,24 @@ export class FtsSessionIndex {
   private async applyChanges(
     onProgress?: (msg: string) => void,
   ): Promise<{ added: number; updated: number; removed: number; moved: number }> {
+    const stats: SyncStats = { headerReads: 0, ftsRowsRead: 0, ftsScans: 0 };
+    this.stats = stats;
+    // Repair session_meta after FTS writes by an older release (or fill it
+    // on first use); a no-op that reads two small tables when they match.
+    this.reconcileMeta(stats);
+
     const discovered = discoverSessionFiles(this.extraSessionDirs, this.extraArchiveDirs, this.sessionDir, this.archiveDir);
 
     let added = 0, updated = 0, removed = 0, moved = 0;
     const pause = createYielder();
 
+    const current = this.meta.readAll();
+    const currentByFile = new Map<string, MetaRow>();
+    for (const m of current.values()) currentByFile.set(m.file, m);
+
     // Build idToFile map from disk (preferring newer mtime on dupes)
     const idToFile = new Map<string, { file: string; archived: boolean; mtimeMs: number; sizeBytes: number }>();
+    const seenFiles = new Set<string>();
     for (const { file, archived } of discovered) {
       if (pause.due()) await pause.yield();
       let mtimeMs: number;
@@ -149,44 +192,23 @@ export class FtsSessionIndex {
         mtimeMs = st.mtimeMs;
         sizeBytes = st.size;
       } catch { continue; }
-      const id = readSessionId(file);
+      seenFiles.add(file);
+      const id = this.sessionIdOf(file, sizeBytes, currentByFile.get(file), stats);
       if (!id) continue;
       const existing = idToFile.get(id);
       if (!existing || mtimeMs > existing.mtimeMs) {
         idToFile.set(id, { file, archived, mtimeMs, sizeBytes });
       }
     }
-
-    // Current index state
-    const currentRows = this.db
-      .prepare("SELECT id, file, mtimeMs, sizeBytes FROM sessions")
-      .all() as any[];
-    const currentIds = new Set(currentRows.map((r) => String(r.id)));
-    const currentById = new Map<string, { file: string; mtimeMs: number; sizeBytes: number }>();
-    for (const r of currentRows) {
-      currentById.set(String(r.id), {
-        file: String(r.file),
-        mtimeMs: Number(r.mtimeMs),
-        sizeBytes: Number(r.sizeBytes ?? 0),
-      });
+    for (const file of this.headerCache.keys()) {
+      if (!seenFiles.has(file)) this.headerCache.delete(file);
     }
-
-    // Remove sessions no longer present
-    const delStmt = this.db.prepare("DELETE FROM sessions WHERE id = ?");
-    this.db.exec("BEGIN");
-    for (const id of currentIds) {
-      if (!idToFile.has(id)) {
-        delStmt.run(id);
-        removed++;
-      }
-    }
-    this.db.exec("COMMIT");
 
     // Figure out what needs (re-)ingestion
     const toIngest: { id: string; file: string; archived: boolean; mtimeMs: number; sizeBytes: number }[] = [];
     const movedUpdates: { id: string; file: string; archived: boolean; mtimeMs: number; sizeBytes: number }[] = [];
     for (const [id, disc] of idToFile.entries()) {
-      const cur = currentById.get(id);
+      const cur = current.get(id);
       if (!cur) {
         toIngest.push({ id, ...disc });
       } else if (cur.sizeBytes !== disc.sizeBytes) {
@@ -198,14 +220,36 @@ export class FtsSessionIndex {
       // else: same size (and same file) — skip even if mtime differs
     }
 
-    // Apply moves (metadata-only) without reparse
-    const moveStmt = this.db.prepare(
+    const moveByRowid = this.db.prepare(
+      "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ? WHERE rowid = ? AND id = ?",
+    );
+    const moveById = this.db.prepare(
       "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ? WHERE id = ?",
     );
-    for (const m of movedUpdates) {
-      moveStmt.run(m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes, m.id);
-      moved++;
+
+    // Remove sessions no longer present, and apply moves (metadata-only, no reparse)
+    this.db.exec("BEGIN");
+    for (const cur of current.values()) {
+      if (idToFile.has(cur.id)) continue;
+      this.deleteFtsRow(cur, stats);
+      this.meta.delete(cur.id);
+      // Sessions never indexed (no user message) had no FTS row to remove.
+      if (cur.ftsRowid !== null) removed++;
     }
+    for (const m of movedUpdates) {
+      const cur = current.get(m.id)!;
+      if (cur.ftsRowid !== null) {
+        const args = [m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes] as const;
+        // A stale ftsRowid (an older release rewrote the row) falls back to a scan by id.
+        if (Number(moveByRowid.run(...args, cur.ftsRowid, m.id).changes) === 0) {
+          stats.ftsScans++;
+          moveById.run(...args, m.id);
+        }
+        moved++;
+      }
+      this.meta.upsert({ ...m, ftsRowid: cur.ftsRowid, ftsDocsize: cur.ftsDocsize });
+    }
+    this.db.exec("COMMIT");
 
     if (toIngest.length > 0) onProgress?.(`Indexing ${toIngest.length} sessions...`);
 
@@ -213,7 +257,6 @@ export class FtsSessionIndex {
       INSERT INTO sessions (id, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, json, summary, name, content)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const replaceDel = this.db.prepare("DELETE FROM sessions WHERE id = ?");
 
     // Commit before each yield so no transaction spans an await: requests
     // served between chunks never meet an open transaction, and other pi
@@ -227,14 +270,21 @@ export class FtsSessionIndex {
         this.db.exec("BEGIN");
       }
       const session = parseSession(item.file, item.archived);
-      if (!session || session.userMessageCount === 0) { done++; continue; }
+      // Unreadable: leave both tables as they are and retry next sync.
+      if (!session) { done++; continue; }
+      const cur = current.get(item.id);
+      const isUpdate = cur !== undefined && cur.ftsRowid !== null;
+      if (session.userMessageCount === 0) {
+        // Not indexed, but remembered so an unchanged file is not reparsed
+        // every sync. A row indexed earlier is kept, as before.
+        if (!isUpdate) this.meta.upsert({ ...item, ftsRowid: null, ftsDocsize: null });
+        done++;
+        continue;
+      }
       const content = buildContent(session);
       const summary = buildSummary(session);
-      const isUpdate = currentIds.has(item.id);
-      // A DELETE by the UNINDEXED id scans the whole table, so only updates
-      // pay it; ids another process inserted meanwhile are deduped below.
-      if (isUpdate) replaceDel.run(item.id);
-      insertStmt.run(
+      if (isUpdate) this.deleteFtsRow(cur, stats);
+      const { lastInsertRowid } = insertStmt.run(
         session.id,
         session.file,
         session.archived ? 1 : 0,
@@ -248,20 +298,69 @@ export class FtsSessionIndex {
         session.name ?? "",
         content,
       );
+      const ftsRowid = Number(lastInsertRowid);
+      this.meta.upsert({ ...item, id: session.id, ftsRowid, ftsDocsize: this.meta.docsizeOf(ftsRowid) });
       if (isUpdate) updated++; else added++;
       done++;
       if (done % 25 === 0) onProgress?.(`Indexed ${done}/${toIngest.length}...`);
     }
-    // Another pi process sharing this DB may have inserted some of the ids
-    // added here since currentRows was read. One scan per sync removes them.
-    if (added > 0) dropDuplicateRows(this.db);
     this.db.exec("COMMIT");
+
+    // Another pi process sharing this DB may have inserted some of these ids
+    // since session_meta was read. Their rows show up as FTS rowids meta
+    // does not know; reconcile reads only those rows and dedupes.
+    if (added + updated > 0) this.reconcileMeta(stats);
 
     return { added, updated, removed, moved };
   }
 
+  /**
+   * A file's session id. Reuses the session_meta row (or the cached header)
+   * when the path and size are unchanged; reads the header otherwise.
+   */
+  private sessionIdOf(file: string, sizeBytes: number, known: MetaRow | undefined, stats: SyncStats): string | null {
+    if (known && known.sizeBytes === sizeBytes) return known.id;
+    const cached = this.headerCache.get(file);
+    if (cached && cached.sizeBytes === sizeBytes) return cached.id;
+    stats.headerReads++;
+    const id = readSessionId(file);
+    if (known) this.headerCache.delete(file);
+    else this.headerCache.set(file, { sizeBytes, id });
+    return id;
+  }
+
+  /**
+   * Delete a session's FTS row by its recorded rowid. The id check guards
+   * against a stale rowid an older release reused for another session; then
+   * it falls back to a scan by id.
+   */
+  private deleteFtsRow(cur: MetaRow, stats: SyncStats): void {
+    if (cur.ftsRowid === null) return;
+    const res = this.db.prepare("DELETE FROM sessions WHERE rowid = ? AND id = ?").run(cur.ftsRowid, cur.id);
+    if (Number(res.changes) > 0) return;
+    stats.ftsScans++;
+    this.db.prepare("DELETE FROM sessions WHERE id = ?").run(cur.id);
+  }
+
+  private reconcileMeta(stats: SyncStats): void {
+    const r = this.meta.reconcile(() => {
+      stats.ftsScans++;
+      dropDuplicateRows(this.db);
+    });
+    stats.ftsRowsRead += r.ftsRowsRead;
+  }
+
   async rebuild(onProgress?: (msg: string) => void, onError?: (msg: string) => void): Promise<void> {
-    this.db.exec("DELETE FROM sessions");
+    this.db.exec("BEGIN");
+    try {
+      this.db.exec("DELETE FROM sessions");
+      this.meta.clear();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
+    this.headerCache.clear();
     await this.sync(onProgress, onError);
   }
 

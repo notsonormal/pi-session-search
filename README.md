@@ -54,13 +54,17 @@ Config is stored at `~/.pi/session-search/config.json`. The `embedder` field is 
 
 ### Sync configuration
 
-By default, the session index re-syncs automatically every 5 minutes after startup.
-Fine-tune or disable this behaviour via the `sync` field:
+By default, the session index syncs once at startup and then refreshes on demand: there is no
+background timer. Before `session_search`, `session_list` or `session_read` answers, the index
+refreshes if the last successful sync started more than `staleAfter` ago (1 minute by default).
+Concurrent tool calls share one refresh. A tool call waits at most 10 seconds for it, then answers
+from the index as it is (with a note) while the refresh finishes in the background.
+`/session-sync` always syncs at once. Fine-tune or disable this behaviour via the `sync` field:
 
 ```json
 {
   "sync": {
-    "interval": 900000,
+    "staleAfter": 30000,
     "initialDelay": 2000,
     "disableForChild": true
   }
@@ -69,14 +73,16 @@ Fine-tune or disable this behaviour via the `sync` field:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `interval` | number | `300000` (5 min) | Milliseconds between periodic re-syncs. Set to `-1` to disable periodic sync entirely (initial startup sync still runs). Any other non-positive value falls back to 5 min with a warning. |
+| `interval` | number | unset (on demand) | Unset: refresh on demand (see `staleAfter`). A positive value: re-sync on a timer every N milliseconds instead (no on-demand refresh). `-1`: no automatic sync at all, neither timer nor on demand (initial startup sync still runs). Any other non-positive value falls back to on demand with a warning. |
+| `staleAfter` | number | `60000` (1 min) | On-demand mode only: a tool call refreshes the index first when the last successful sync started at least this many milliseconds ago. `0` refreshes before every call. A negative value falls back to the default with a warning. |
 | `initialDelay` | number | `0` (immediate) | Milliseconds to wait before the first startup sync. Set to `-1` to skip the initial sync entirely. Set to a positive value to defer startup sync (e.g., `2000` to let pi finish booting first). |
 | `disableForChild` | boolean | `false` | When `true`, automatically disables both initial and periodic sync if the pi process is detected as a subagent child (`PI_SUBAGENT_DEPTH > 0`) or running non-interactively (`!process.stdin.isTTY`). Useful for CI/CD pipelines and nested agent workflows. |
 
 **Common configurations:**
 
 - **Disable all sync**: `{ "sync": { "interval": -1, "initialDelay": -1 } }`
-- **Slower sync cadence**: `{ "sync": { "interval": 900000 } }` (every 15 min)
+- **Periodic sync instead of on demand**: `{ "sync": { "interval": 900000 } }` (every 15 min)
+- **Fresher on-demand results**: `{ "sync": { "staleAfter": 10000 } }` (refresh if older than 10 s)
 - **Defer startup sync**: `{ "sync": { "initialDelay": 3000 } }` (wait 3 seconds)
 - **Auto-disable in children**: `{ "sync": { "disableForChild": true } }`
 
@@ -167,7 +173,8 @@ Tested against a 2,159-session corpus: hybrid surfaces **75% more relevant docum
 ### Indexing
 
 - Index stored at `~/.pi/session-search/index/`
-- Incremental sync on startup + configurable periodic re-sync (default 5 min)
+- Incremental sync on startup, then on demand before a tool answers (or on a configurable timer)
+- The change check reads a small `session_meta` table (id, path, size, mtime per session), not the FTS table, and reads a session file's header only when its path or size is new; a sync with no changes reads well under 1 MB
 - All index work (discovery, parsing, SQLite, embeddings) runs on a worker thread (`dist/index-worker.js`); pi's main thread only exchanges messages with it. If that file is missing, the index runs in-process instead
 - Two separate SQLite DBs: `sessions-fts.db` (pure-FTS mode) and `hybrid-fts.db` (side-car for embedder mode)
 - Switching modes doesn't corrupt state

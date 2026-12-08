@@ -5,13 +5,15 @@ import {
   saveConfig,
   getConfigPath,
   getIndexDir,
-  DEFAULT_SYNC_INTERVAL_MS,
   DEFAULT_INITIAL_DELAY_MS,
+  DEFAULT_STALE_AFTER_MS,
+  ON_DEMAND_WAIT_MS,
 } from "./config";
 import type { Config } from "./config";
 import { createIndexService, spawnIndexWorker } from "./index-service";
 import type { IndexOptions, IndexService, SyncResult } from "./index-service";
 import { readSessionConversation } from "./reader";
+import { Refresher } from "./refresher";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +47,9 @@ type IndexState = "off" | "loading" | "warming" | "ready" | "failed";
 const WARMING_NOTE =
   "Note: session index warming (initial sync still running), so results may be incomplete.";
 
+const REFRESH_PENDING_NOTE =
+  "Note: session index refresh still running, so the newest sessions may be missing.";
+
 /** "<cause>. Run /reload to restart indexing." without doubling a trailing period. */
 function withReloadHint(cause: string): string {
   return `${cause.replace(/\.$/, "")}. Run /reload to restart indexing.`;
@@ -56,25 +61,43 @@ function textResult(text: string, details: Record<string, unknown> = {}) {
 }
 
 /**
- * Resolve the effective sync interval and return the timer action.
+ * How the index stays fresh after the startup sync.
  *
- * - `undefined` → silent default (no warning)
- * - `-1` → `{ disabled: true }` (no timer)
- * - `> 0` → `{ disabled: false, intervalMs: <value> }` (timer fires every N ms)
- * - other ≤ 0 → `{ disabled: false, intervalMs: DEFAULT, fallback: true }` (warn + default)
+ * - `on-demand`: no timer; the tools refresh first when the index is stale.
+ * - `timer`: a periodic sync every `intervalMs` (no on-demand refresh).
+ * - `disabled`: neither; only the startup sync and /session-sync.
  */
-export function resolveSyncAction(rawInterval?: number): {
-  disabled: boolean;
-  intervalMs?: number;
-  fallback?: boolean;
-} {
-  if (rawInterval === undefined)
-    return { disabled: false, intervalMs: DEFAULT_SYNC_INTERVAL_MS };
-  if (rawInterval === -1) return { disabled: true };
-  if (rawInterval <= 0) {
-    return { disabled: false, intervalMs: DEFAULT_SYNC_INTERVAL_MS, fallback: true };
-  }
-  return { disabled: false, intervalMs: rawInterval };
+export type SyncAction =
+  | { mode: "on-demand"; fallback?: boolean }
+  | { mode: "timer"; intervalMs: number }
+  | { mode: "disabled" };
+
+/**
+ * Map the raw `sync.interval` config value to a sync mode.
+ *
+ * - `undefined` → on-demand, silently (the default)
+ * - `-1` → disabled
+ * - `> 0` → timer every N ms (the pre-on-demand behaviour, kept on request)
+ * - other ≤ 0 → on-demand with `fallback: true` (warn)
+ */
+export function resolveSyncAction(rawInterval?: number): SyncAction {
+  if (rawInterval === undefined) return { mode: "on-demand" };
+  if (rawInterval === -1) return { mode: "disabled" };
+  if (rawInterval <= 0) return { mode: "on-demand", fallback: true };
+  return { mode: "timer", intervalMs: rawInterval };
+}
+
+/**
+ * Map the raw `sync.staleAfter` config value to the on-demand threshold.
+ *
+ * - `undefined` → default, silently
+ * - `>= 0` → that many ms (0 refreshes before every tool call)
+ * - `< 0` → default with `fallback: true` (warn)
+ */
+export function resolveStaleAfter(raw?: number): { staleAfterMs: number; fallback?: boolean } {
+  if (raw === undefined) return { staleAfterMs: DEFAULT_STALE_AFTER_MS };
+  if (raw < 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS, fallback: true };
+  return { staleAfterMs: raw };
 }
 
 /**
@@ -121,6 +144,10 @@ export default function (pi: ExtensionAPI) {
   let currentConfig: Config | null = null;
   let syncTimer: ReturnType<typeof setInterval> | null = null;
   let sessionCwd: string | undefined;
+  // Every sync of sessionIndex goes through it (single flight, last success time).
+  let refresher: Refresher | null = null;
+  let syncMode: SyncAction["mode"] = "on-demand";
+  let staleAfterMs = DEFAULT_STALE_AFTER_MS;
 
   // Track one-shot timers so session_shutdown can clear them. Without this,
   // deferred callbacks fire after teardown, touch ctx.ui, and hit
@@ -147,9 +174,6 @@ export default function (pi: ExtensionAPI) {
     return handle;
   }
 
-  // Resolved from config at session_start; -1 means auto-sync disabled.
-  let effectiveSyncIntervalMs = DEFAULT_SYNC_INTERVAL_MS;
-
   /**
    * The index when it can answer (possibly while warming), or the text a tool
    * should return instead.
@@ -160,6 +184,17 @@ export default function (pi: ExtensionAPI) {
       return "Session index warming (loading the saved index). Try again in a moment.";
     }
     return sessionIndex;
+  }
+
+  /**
+   * On-demand mode: refresh before a tool answers when the last successful
+   * sync is stale. Returns a note for the answer when the wait cap was hit.
+   * While the startup sync runs ("warming") the tools answer at once, as before.
+   */
+  async function refreshBeforeAnswer(): Promise<string> {
+    if (syncMode !== "on-demand" || !refresher || indexState !== "ready") return "";
+    const outcome = await refresher.refreshIfStale(staleAfterMs, ON_DEMAND_WAIT_MS);
+    return outcome === "timeout" ? `${REFRESH_PENDING_NOTE}\n\n` : "";
   }
 
   // ------------------------------------------------------------------
@@ -239,16 +274,23 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(`session-search: ${err.message}`, "warning");
     }
 
-    // Apply configurable sync interval (from nested sync.interval)
+    // Apply configurable sync mode (from nested sync.interval) and on-demand threshold
     let syncAction = resolveSyncAction(currentConfig?.sync?.interval);
-    effectiveSyncIntervalMs = syncAction.intervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
+    const staleAction = resolveStaleAfter(currentConfig?.sync?.staleAfter);
+    staleAfterMs = staleAction.staleAfterMs;
+    if (staleAction.fallback) {
+      ctx.ui.notify(
+        `session-search: invalid sync.staleAfter, falling back to ${DEFAULT_STALE_AFTER_MS / 1000}s`,
+        "warning",
+      );
+    }
 
     // Apply configurable initial sync delay (from nested sync.initialDelay)
     let initialAction = resolveInitialSyncAction(currentConfig?.sync?.initialDelay);
 
     // Auto-disable for child processes if configured
     if (currentConfig?.sync?.disableForChild && isChildProcess()) {
-      syncAction = { disabled: true };
+      syncAction = { mode: "disabled" };
       initialAction = { skip: true };
       ctx.ui.notify("session-search: sync auto-disabled (child process detected)", "info");
     }
@@ -298,7 +340,7 @@ export default function (pi: ExtensionAPI) {
   async function startIndex(
     config: Config | null,
     ctx: any,
-    syncAction?: ReturnType<typeof resolveSyncAction>,
+    syncAction?: SyncAction,
     initialAction?: ReturnType<typeof resolveInitialSyncAction>,
   ): Promise<void> {
     try {
@@ -316,6 +358,8 @@ export default function (pi: ExtensionAPI) {
         ctx,
       );
       sessionIndex = index;
+      const sync = new Refresher((callbacks) => index.sync(callbacks));
+      refresher = sync;
 
       // In-process fallback: yield first so the synchronous load runs after
       // session_start's own turn rather than inside it.
@@ -338,7 +382,7 @@ export default function (pi: ExtensionAPI) {
       }
       if (shuttingDown) return;
 
-      scheduleSyncs(index, ctx, syncAction, initialAction);
+      scheduleSyncs(index, sync, ctx, syncAction, initialAction);
     } catch (err: any) {
       // Failed init (e.g. FTS5 unavailable on an old Node 22) — drop the broken
       // handle so tool calls report the cause instead of a half-initialized
@@ -350,13 +394,15 @@ export default function (pi: ExtensionAPI) {
       }
       void sessionIndex?.close().catch(() => {});
       sessionIndex = null;
+      refresher = null;
     }
   }
 
   function scheduleSyncs(
     index: IndexService,
+    sync: Refresher,
     ctx: any,
-    syncAction?: ReturnType<typeof resolveSyncAction>,
+    syncAction?: SyncAction,
     initialAction?: ReturnType<typeof resolveInitialSyncAction>,
   ): void {
     // Resolve initial sync action (skip/delay/immediate)
@@ -381,7 +427,7 @@ export default function (pi: ExtensionAPI) {
       const delayMs = initAction.delayMs ?? DEFAULT_INITIAL_DELAY_MS;
       const runSync = () =>
         Promise.race([
-          index.sync({
+          sync.run({
             onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
             onError: notifySyncError(ctx),
           }),
@@ -425,23 +471,26 @@ export default function (pi: ExtensionAPI) {
       else setImmediate(() => void initialSync());
     }
 
-    // Periodic background sync to pick up new/changed sessions
-    const action = syncAction ?? resolveSyncAction(effectiveSyncIntervalMs);
-    if (action.disabled) {
-      ctx.ui.notify("session-search: auto-sync disabled (set sync.interval > 0 to re-enable)", "info");
-    } else if (action.fallback) {
+    // After the startup sync: on demand (default), a periodic timer, or nothing.
+    const action = syncAction ?? resolveSyncAction(undefined);
+    syncMode = action.mode;
+    if (action.mode === "disabled") {
       ctx.ui.notify(
-        `session-search: invalid sync.interval, falling back to ${DEFAULT_SYNC_INTERVAL_MS / 1000}s`,
+        "session-search: auto-sync disabled (remove sync.interval for on-demand refresh, or set it > 0 for a timer)",
+        "info",
+      );
+    } else if (action.mode === "on-demand" && action.fallback) {
+      ctx.ui.notify(
+        "session-search: invalid sync.interval, falling back to on-demand refresh",
         "warning",
       );
-      effectiveSyncIntervalMs = DEFAULT_SYNC_INTERVAL_MS;
     }
 
-    if (!action.disabled && effectiveSyncIntervalMs > 0) {
+    if (action.mode === "timer") {
       syncTimer = setInterval(async () => {
         if (shuttingDown || indexState === "failed") return;
         try {
-          const result = await index.sync();
+          const result = await sync.run();
           if (shuttingDown) return;
           const changes = formatChanges(result);
           if (changes) {
@@ -454,7 +503,7 @@ export default function (pi: ExtensionAPI) {
         } catch {
           // Silent — don't spam on background sync failures
         }
-      }, effectiveSyncIntervalMs);
+      }, action.intervalMs);
     }
   }
 
@@ -470,6 +519,7 @@ export default function (pi: ExtensionAPI) {
     pendingTimers.clear();
     const index = sessionIndex;
     sessionIndex = null;
+    refresher = null;
     await index?.close().catch(() => {});
   });
 
@@ -629,12 +679,13 @@ export default function (pi: ExtensionAPI) {
     description: "Force an immediate incremental re-sync of session index",
     handler: async (_args, ctx) => {
       const index = usableIndex();
-      if (typeof index === "string") {
-        ctx.ui.notify(index, "warning");
+      if (typeof index === "string" || !refresher) {
+        ctx.ui.notify(typeof index === "string" ? index : "Session index is not open.", "warning");
         return;
       }
       try {
-        const r = await index.sync({
+        // Through the refresher: joins a sync in flight and counts as a refresh.
+        const r = await refresher.run({
           onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
           onError: notifySyncError(ctx),
         });
@@ -711,8 +762,9 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params) {
       const index = usableIndex();
       if (typeof index === "string") return textResult(index);
+      const refreshNote = await refreshBeforeAnswer();
       const warming = indexState === "warming";
-      const note = warming ? `${WARMING_NOTE}\n\n` : "";
+      const note = warming ? `${WARMING_NOTE}\n\n` : refreshNote;
 
       const limit = Math.min(params.limit ?? 10, 25);
 
@@ -798,8 +850,9 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params) {
       const index = usableIndex();
       if (typeof index === "string") return textResult(index);
+      const refreshNote = await refreshBeforeAnswer();
       const warming = indexState === "warming";
-      const note = warming ? `${WARMING_NOTE}\n\n` : "";
+      const note = warming ? `${WARMING_NOTE}\n\n` : refreshNote;
 
       const indexSize = await index.size();
       if (indexSize === 0) {
@@ -883,11 +936,13 @@ export default function (pi: ExtensionAPI) {
       if (!filePath.endsWith(".jsonl") && !filePath.includes("/")) {
         const index = usableIndex();
         if (typeof index === "string") return textResult(index);
+        const refreshNote = await refreshBeforeAnswer();
         const entry = await index.get(filePath);
         if (entry) {
           filePath = entry.session.file;
         } else {
-          const note = indexState === "warming" ? `\n\n${WARMING_NOTE}` : "";
+          const pending = indexState === "warming" ? WARMING_NOTE : refreshNote.trim();
+          const note = pending ? `\n\n${pending}` : "";
           return textResult(
             `Session not found: "${params.session}". Use session_search or session_list to find the session file path.${note}`,
           );

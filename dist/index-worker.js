@@ -502,11 +502,173 @@ function fts5ErrorMessage() {
   return `SQLite FTS5 is not available in this Node runtime. pi-session-search requires Node 22.19+ or 24+ (where node:sqlite ships with FTS5 compiled in). Current: Node ${process.versions.node}. Upgrade Node and restart pi.`;
 }
 
+// src/session-meta.ts
+var MAX_RECONCILE_PASSES = 3;
+function createMetaTable(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_meta (
+      id TEXT PRIMARY KEY NOT NULL,
+      file TEXT NOT NULL,
+      archived INTEGER NOT NULL,
+      mtimeMs REAL NOT NULL,
+      sizeBytes INTEGER NOT NULL,
+      ftsRowid INTEGER,
+      ftsDocsize BLOB
+    )
+  `);
+}
+function dropMetaTable(db) {
+  db.exec("DROP TABLE IF EXISTS session_meta");
+}
+var SessionMeta = class {
+  constructor(db) {
+    this.db = db;
+  }
+  db;
+  readAll() {
+    const rows = this.db.prepare("SELECT id, file, archived, mtimeMs, sizeBytes, ftsRowid, ftsDocsize FROM session_meta").all();
+    const out = /* @__PURE__ */ new Map();
+    for (const r of rows) {
+      out.set(String(r.id), {
+        id: String(r.id),
+        file: String(r.file),
+        archived: Number(r.archived) === 1,
+        mtimeMs: Number(r.mtimeMs),
+        sizeBytes: Number(r.sizeBytes),
+        ftsRowid: r.ftsRowid === null ? null : Number(r.ftsRowid),
+        ftsDocsize: r.ftsDocsize === null ? null : hex(r.ftsDocsize)
+      });
+    }
+    return out;
+  }
+  upsert(row) {
+    this.db.prepare(
+      `INSERT OR REPLACE INTO session_meta (id, file, archived, mtimeMs, sizeBytes, ftsRowid, ftsDocsize)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      row.id,
+      row.file,
+      row.archived ? 1 : 0,
+      row.mtimeMs,
+      row.sizeBytes,
+      row.ftsRowid,
+      row.ftsDocsize === null ? null : Buffer.from(row.ftsDocsize, "hex")
+    );
+  }
+  /** Hex docsize of one FTS row (a primary-key lookup); null if the row is gone. */
+  docsizeOf(rowid) {
+    const r = this.db.prepare("SELECT sz FROM sessions_docsize WHERE id = ?").get(rowid);
+    return r ? hex(r.sz) : null;
+  }
+  delete(id) {
+    this.db.prepare("DELETE FROM session_meta WHERE id = ?").run(id);
+  }
+  clear() {
+    this.db.exec("DELETE FROM session_meta");
+  }
+  /** rowid → hex docsize of every FTS row, from the docsize shadow table (one small row each). */
+  ftsDocsizes() {
+    const rows = this.db.prepare("SELECT id, sz FROM sessions_docsize").all();
+    return new Map(rows.map((r) => [Number(r.id), hex(r.sz)]));
+  }
+  /** True when every FTS row is recorded in session_meta and nothing more. */
+  matchesFts() {
+    this.db.exec("BEGIN");
+    try {
+      return diff(this.ftsDocsizes(), this.readAll()).inSync;
+    } finally {
+      this.db.exec("COMMIT");
+    }
+  }
+  /**
+   * Bring session_meta in line with the FTS rows. Cheap when they already
+   * match (two small reads, no write lock). Otherwise, under the write lock:
+   * drop meta rows whose FTS row is gone or rewritten, and read the metadata
+   * of each FTS row meta does not know (by rowid, so only those rows are
+   * read). Two FTS rows for one id are deduplicated. Returns how many FTS
+   * rows it read.
+   */
+  reconcile(dropDuplicates) {
+    let ftsRowsRead = 0;
+    let deduped = false;
+    if (this.matchesFts()) return { ftsRowsRead, deduped };
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const byRowid = this.db.prepare(
+        "SELECT rowid, id, file, archived, mtimeMs, sizeBytes FROM sessions WHERE rowid = ?"
+      );
+      const dropStale = this.db.prepare("DELETE FROM session_meta WHERE id = ? AND ftsRowid = ?");
+      for (let pass = 0; pass < MAX_RECONCILE_PASSES; pass++) {
+        const meta = this.readAll();
+        const fts = this.ftsDocsizes();
+        const d = diff(fts, meta);
+        if (d.inSync) break;
+        for (const m of d.missing) {
+          dropStale.run(m.id, m.ftsRowid);
+          meta.delete(m.id);
+        }
+        let duplicate = false;
+        for (const rowid of d.extra) {
+          const r = byRowid.get(rowid);
+          ftsRowsRead++;
+          if (!r) continue;
+          const id = String(r.id);
+          const known = meta.get(id);
+          if (known && known.ftsRowid !== null) {
+            duplicate = true;
+            continue;
+          }
+          const row = {
+            id,
+            file: String(r.file),
+            archived: Number(r.archived) === 1,
+            mtimeMs: Number(r.mtimeMs),
+            sizeBytes: Number(r.sizeBytes ?? 0),
+            ftsRowid: rowid,
+            ftsDocsize: fts.get(rowid) ?? null
+          };
+          this.upsert(row);
+          meta.set(id, row);
+        }
+        if (!duplicate) break;
+        dropDuplicates();
+        deduped = true;
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
+    return { ftsRowsRead, deduped };
+  }
+};
+function diff(fts, meta) {
+  const known = /* @__PURE__ */ new Set();
+  const missing = [];
+  for (const m of meta.values()) {
+    if (m.ftsRowid === null) continue;
+    if (fts.get(m.ftsRowid) === m.ftsDocsize) known.add(m.ftsRowid);
+    else missing.push(m);
+  }
+  const extra = [...fts.keys()].filter((r) => !known.has(r));
+  return { inSync: missing.length === 0 && extra.length === 0, missing, extra };
+}
+function hex(blob) {
+  return Buffer.from(blob).toString("hex");
+}
+
 // src/fts-index.ts
 var BUSY_TIMEOUT_MS = 5e3;
 var HEALED_USER_VERSION = 1;
 var FtsSessionIndex = class {
   db;
+  meta;
+  /**
+   * Session id of discovered files that have no session_meta row (no header,
+   * or a duplicate id), by path, so an unchanged one is not read every sync.
+   */
+  headerCache = /* @__PURE__ */ new Map();
+  stats = { headerReads: 0, ftsRowsRead: 0, ftsScans: 0 };
   dbPath;
   indexDir;
   extraSessionDirs;
@@ -534,6 +696,7 @@ var FtsSessionIndex = class {
     }
     if (!hasSizeBytes) {
       this.db.exec("DROP TABLE IF EXISTS sessions");
+      dropMetaTable(this.db);
     }
     this.db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS sessions USING fts5(
@@ -552,6 +715,8 @@ var FtsSessionIndex = class {
         tokenize='porter unicode61'
       );
     `);
+    createMetaTable(this.db);
+    this.meta = new SessionMeta(this.db);
     this.dropOldDuplicatesOnce();
   }
   /**
@@ -579,9 +744,14 @@ var FtsSessionIndex = class {
   }
   save() {
   }
+  /** Counted on the docsize shadow table (one small row per FTS row), not the content rows. */
   size() {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions").get();
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions_docsize").get();
     return Number(row?.n ?? 0);
+  }
+  /** What the last sync read to find the changes. */
+  lastSyncStats() {
+    return { ...this.stats };
   }
   async sync(onProgress, _onError) {
     try {
@@ -592,10 +762,17 @@ var FtsSessionIndex = class {
     }
   }
   async applyChanges(onProgress) {
+    const stats = { headerReads: 0, ftsRowsRead: 0, ftsScans: 0 };
+    this.stats = stats;
+    this.reconcileMeta(stats);
     const discovered = discoverSessionFiles(this.extraSessionDirs, this.extraArchiveDirs, this.sessionDir, this.archiveDir);
     let added = 0, updated = 0, removed = 0, moved = 0;
     const pause = createYielder();
+    const current = this.meta.readAll();
+    const currentByFile = /* @__PURE__ */ new Map();
+    for (const m of current.values()) currentByFile.set(m.file, m);
     const idToFile = /* @__PURE__ */ new Map();
+    const seenFiles = /* @__PURE__ */ new Set();
     for (const { file, archived } of discovered) {
       if (pause.due()) await pause.yield();
       let mtimeMs;
@@ -607,36 +784,21 @@ var FtsSessionIndex = class {
       } catch {
         continue;
       }
-      const id = readSessionId(file);
+      seenFiles.add(file);
+      const id = this.sessionIdOf(file, sizeBytes, currentByFile.get(file), stats);
       if (!id) continue;
       const existing = idToFile.get(id);
       if (!existing || mtimeMs > existing.mtimeMs) {
         idToFile.set(id, { file, archived, mtimeMs, sizeBytes });
       }
     }
-    const currentRows = this.db.prepare("SELECT id, file, mtimeMs, sizeBytes FROM sessions").all();
-    const currentIds = new Set(currentRows.map((r) => String(r.id)));
-    const currentById = /* @__PURE__ */ new Map();
-    for (const r of currentRows) {
-      currentById.set(String(r.id), {
-        file: String(r.file),
-        mtimeMs: Number(r.mtimeMs),
-        sizeBytes: Number(r.sizeBytes ?? 0)
-      });
+    for (const file of this.headerCache.keys()) {
+      if (!seenFiles.has(file)) this.headerCache.delete(file);
     }
-    const delStmt = this.db.prepare("DELETE FROM sessions WHERE id = ?");
-    this.db.exec("BEGIN");
-    for (const id of currentIds) {
-      if (!idToFile.has(id)) {
-        delStmt.run(id);
-        removed++;
-      }
-    }
-    this.db.exec("COMMIT");
     const toIngest = [];
     const movedUpdates = [];
     for (const [id, disc] of idToFile.entries()) {
-      const cur = currentById.get(id);
+      const cur = current.get(id);
       if (!cur) {
         toIngest.push({ id, ...disc });
       } else if (cur.sizeBytes !== disc.sizeBytes) {
@@ -645,19 +807,37 @@ var FtsSessionIndex = class {
         movedUpdates.push({ id, ...disc });
       }
     }
-    const moveStmt = this.db.prepare(
+    const moveByRowid = this.db.prepare(
+      "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ? WHERE rowid = ? AND id = ?"
+    );
+    const moveById = this.db.prepare(
       "UPDATE sessions SET file = ?, archived = ?, mtimeMs = ?, sizeBytes = ? WHERE id = ?"
     );
-    for (const m of movedUpdates) {
-      moveStmt.run(m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes, m.id);
-      moved++;
+    this.db.exec("BEGIN");
+    for (const cur of current.values()) {
+      if (idToFile.has(cur.id)) continue;
+      this.deleteFtsRow(cur, stats);
+      this.meta.delete(cur.id);
+      if (cur.ftsRowid !== null) removed++;
     }
+    for (const m of movedUpdates) {
+      const cur = current.get(m.id);
+      if (cur.ftsRowid !== null) {
+        const args = [m.file, m.archived ? 1 : 0, m.mtimeMs, m.sizeBytes];
+        if (Number(moveByRowid.run(...args, cur.ftsRowid, m.id).changes) === 0) {
+          stats.ftsScans++;
+          moveById.run(...args, m.id);
+        }
+        moved++;
+      }
+      this.meta.upsert({ ...m, ftsRowid: cur.ftsRowid, ftsDocsize: cur.ftsDocsize });
+    }
+    this.db.exec("COMMIT");
     if (toIngest.length > 0) onProgress?.(`Indexing ${toIngest.length} sessions...`);
     const insertStmt = this.db.prepare(`
       INSERT INTO sessions (id, file, archived, startedAt, projectSlug, cwd, mtimeMs, sizeBytes, json, summary, name, content)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const replaceDel = this.db.prepare("DELETE FROM sessions WHERE id = ?");
     this.db.exec("BEGIN");
     let done = 0;
     for (const item of toIngest) {
@@ -667,15 +847,21 @@ var FtsSessionIndex = class {
         this.db.exec("BEGIN");
       }
       const session = parseSession(item.file, item.archived);
-      if (!session || session.userMessageCount === 0) {
+      if (!session) {
+        done++;
+        continue;
+      }
+      const cur = current.get(item.id);
+      const isUpdate = cur !== void 0 && cur.ftsRowid !== null;
+      if (session.userMessageCount === 0) {
+        if (!isUpdate) this.meta.upsert({ ...item, ftsRowid: null, ftsDocsize: null });
         done++;
         continue;
       }
       const content = buildContent(session);
       const summary = buildSummary(session);
-      const isUpdate = currentIds.has(item.id);
-      if (isUpdate) replaceDel.run(item.id);
-      insertStmt.run(
+      if (isUpdate) this.deleteFtsRow(cur, stats);
+      const { lastInsertRowid } = insertStmt.run(
         session.id,
         session.file,
         session.archived ? 1 : 0,
@@ -689,17 +875,61 @@ var FtsSessionIndex = class {
         session.name ?? "",
         content
       );
+      const ftsRowid = Number(lastInsertRowid);
+      this.meta.upsert({ ...item, id: session.id, ftsRowid, ftsDocsize: this.meta.docsizeOf(ftsRowid) });
       if (isUpdate) updated++;
       else added++;
       done++;
       if (done % 25 === 0) onProgress?.(`Indexed ${done}/${toIngest.length}...`);
     }
-    if (added > 0) dropDuplicateRows(this.db);
     this.db.exec("COMMIT");
+    if (added + updated > 0) this.reconcileMeta(stats);
     return { added, updated, removed, moved };
   }
+  /**
+   * A file's session id. Reuses the session_meta row (or the cached header)
+   * when the path and size are unchanged; reads the header otherwise.
+   */
+  sessionIdOf(file, sizeBytes, known, stats) {
+    if (known && known.sizeBytes === sizeBytes) return known.id;
+    const cached2 = this.headerCache.get(file);
+    if (cached2 && cached2.sizeBytes === sizeBytes) return cached2.id;
+    stats.headerReads++;
+    const id = readSessionId(file);
+    if (known) this.headerCache.delete(file);
+    else this.headerCache.set(file, { sizeBytes, id });
+    return id;
+  }
+  /**
+   * Delete a session's FTS row by its recorded rowid. The id check guards
+   * against a stale rowid an older release reused for another session; then
+   * it falls back to a scan by id.
+   */
+  deleteFtsRow(cur, stats) {
+    if (cur.ftsRowid === null) return;
+    const res = this.db.prepare("DELETE FROM sessions WHERE rowid = ? AND id = ?").run(cur.ftsRowid, cur.id);
+    if (Number(res.changes) > 0) return;
+    stats.ftsScans++;
+    this.db.prepare("DELETE FROM sessions WHERE id = ?").run(cur.id);
+  }
+  reconcileMeta(stats) {
+    const r = this.meta.reconcile(() => {
+      stats.ftsScans++;
+      dropDuplicateRows(this.db);
+    });
+    stats.ftsRowsRead += r.ftsRowsRead;
+  }
   async rebuild(onProgress, onError) {
-    this.db.exec("DELETE FROM sessions");
+    this.db.exec("BEGIN");
+    try {
+      this.db.exec("DELETE FROM sessions");
+      this.meta.clear();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
+    this.headerCache.clear();
     await this.sync(onProgress, onError);
   }
   async search(query, limit = 10, _signal, project) {

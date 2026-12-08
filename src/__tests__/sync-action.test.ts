@@ -1,6 +1,6 @@
 /**
  * Tests for resolveSyncAction — the pure decision function that maps
- * raw sync.intervalMs config values to timer behaviour.
+ * raw sync.interval config values to a sync mode (on-demand, timer, disabled).
  *
  * This isolates the logic from the ExtensionAPI so we can assert that
  * setInterval isn't scheduled when intervalMs === -1 without needing
@@ -8,42 +8,42 @@
  */
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { resolveSyncAction, resolveInitialSyncAction, isChildProcess } from "../index";
+import { resolveSyncAction, resolveStaleAfter, resolveInitialSyncAction, isChildProcess } from "../index";
 
 describe("resolveSyncAction", () => {
   it("returns disabled for -1", () => {
-    const result = resolveSyncAction(-1);
-    assert.equal(result.disabled, true);
-    assert.equal(result.intervalMs, undefined);
-    assert.equal(result.fallback, undefined);
+    assert.deepEqual(resolveSyncAction(-1), { mode: "disabled" });
   });
 
-  it("returns timer interval for positive values", () => {
-    const result = resolveSyncAction(900_000);
-    assert.equal(result.disabled, false);
-    assert.equal(result.intervalMs, 900_000);
-    assert.equal(result.fallback, undefined);
+  it("returns a timer for positive values (explicit interval keeps the old timer)", () => {
+    assert.deepEqual(resolveSyncAction(900_000), { mode: "timer", intervalMs: 900_000 });
   });
 
-  it("falls back to default for 0 with warning flag", () => {
-    const result = resolveSyncAction(0);
-    assert.equal(result.disabled, false);
-    assert.ok(result.intervalMs && result.intervalMs > 0);
-    assert.equal(result.fallback, true);
+  it("falls back to on-demand for 0 with warning flag", () => {
+    assert.deepEqual(resolveSyncAction(0), { mode: "on-demand", fallback: true });
   });
 
-  it("falls back to default for any negative value other than -1", () => {
-    const result = resolveSyncAction(-2);
-    assert.equal(result.disabled, false);
-    assert.ok(result.intervalMs && result.intervalMs > 0);
-    assert.equal(result.fallback, true);
+  it("falls back to on-demand for any negative value other than -1", () => {
+    assert.deepEqual(resolveSyncAction(-2), { mode: "on-demand", fallback: true });
   });
 
-  it("returns silent default when undefined (no config) — no fallback warning", () => {
-    const result = resolveSyncAction(undefined);
-    assert.equal(result.disabled, false);
-    assert.ok(result.intervalMs && result.intervalMs > 0);
-    assert.equal(result.fallback, undefined); // absent config must not warn
+  it("defaults to on-demand when undefined (no config), without a warning", () => {
+    assert.deepEqual(resolveSyncAction(undefined), { mode: "on-demand" });
+  });
+});
+
+describe("resolveStaleAfter", () => {
+  it("defaults to 60 s without a warning", () => {
+    assert.deepEqual(resolveStaleAfter(undefined), { staleAfterMs: 60_000 });
+  });
+
+  it("accepts 0 (refresh before every call) and positive values", () => {
+    assert.deepEqual(resolveStaleAfter(0), { staleAfterMs: 0 });
+    assert.deepEqual(resolveStaleAfter(5_000), { staleAfterMs: 5_000 });
+  });
+
+  it("falls back to the default for negative values with a warning flag", () => {
+    assert.deepEqual(resolveStaleAfter(-1), { staleAfterMs: 60_000, fallback: true });
   });
 });
 
