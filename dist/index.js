@@ -1966,14 +1966,33 @@ function index_default(pi) {
   function scheduleTimer(fn, ms) {
     const handle = setTimeout(() => {
       pendingTimers.delete(handle);
-      if (shuttingDown) return;
-      try {
-        fn();
-      } catch {
-      }
+      if (!shuttingDown) fn();
     }, ms);
     pendingTimers.add(handle);
     return handle;
+  }
+  function ctxLive(ctx) {
+    if (shuttingDown) return false;
+    try {
+      void ctx.hasUI;
+      return true;
+    } catch {
+      void shutdown();
+      return false;
+    }
+  }
+  function backgroundUi(ctx, call) {
+    if (!ctxLive(ctx)) return;
+    try {
+      call(ctx.ui);
+    } catch {
+    }
+  }
+  function backgroundStatus(ctx, text) {
+    backgroundUi(ctx, (u) => u.setStatus("session-search", text));
+  }
+  function backgroundNotify(ctx, message, level) {
+    backgroundUi(ctx, (u) => u.notify(message, level));
   }
   function usableIndex() {
     if (indexState === "failed") return `Session index unavailable: ${indexError}`;
@@ -2057,7 +2076,7 @@ ${lines.join("\n")}
     ]);
   });
   function notifySyncError(ctx) {
-    return (msg) => ctx.ui.notify(`session-search: ${msg}`, "warning");
+    return (msg) => backgroundNotify(ctx, `session-search: ${msg}`, "warning");
   }
   function formatChanges(r, movedLabel = " moved") {
     const parts = [];
@@ -2074,7 +2093,7 @@ ${lines.join("\n")}
       indexError = withReloadHint(err.message);
       if (syncTimer) clearInterval(syncTimer);
       syncTimer = null;
-      if (!shuttingDown) ctx.ui.notify(`session-search: ${indexError}`, "error");
+      backgroundNotify(ctx, `session-search: ${indexError}`, "error");
     });
   }
   async function startIndex(config, ctx, syncAction, initialAction) {
@@ -2109,7 +2128,7 @@ ${lines.join("\n")}
       if (indexState !== "failed") {
         indexState = "failed";
         indexError = err.message;
-        if (!shuttingDown) ctx.ui.notify(`session-search init failed: ${err.message}`, "error");
+        backgroundNotify(ctx, `session-search init failed: ${err.message}`, "error");
       }
       void sessionIndex?.close().catch(() => {
       });
@@ -2121,22 +2140,16 @@ ${lines.join("\n")}
     const initAction = initialAction ?? resolveInitialSyncAction(DEFAULT_INITIAL_DELAY_MS);
     if (initAction.skip) {
       indexState = "ready";
-      ctx.ui.notify(
-        "session-search: initial sync skipped (set sync.initialDelay >= 0 to enable)",
-        "info"
-      );
+      backgroundNotify(ctx, "session-search: initial sync skipped (set sync.initialDelay >= 0 to enable)", "info");
     } else if (initAction.fallback) {
-      ctx.ui.notify(
-        "session-search: invalid sync.initialDelay, falling back to immediate",
-        "warning"
-      );
+      backgroundNotify(ctx, "session-search: invalid sync.initialDelay, falling back to immediate", "warning");
     }
     if (!initAction.skip) {
       const SYNC_TIMEOUT_MS = 6e5;
       const delayMs = initAction.delayMs ?? DEFAULT_INITIAL_DELAY_MS;
       const runSync = () => Promise.race([
         sync.run({
-          onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+          onProgress: (msg) => backgroundStatus(ctx, msg),
           onError: notifySyncError(ctx)
         }),
         new Promise(
@@ -2148,24 +2161,22 @@ ${lines.join("\n")}
           const syncResult = await runSync();
           if (shuttingDown) return;
           if (syncResult === null) {
-            ctx.ui.notify("session-search: sync timed out (index may be stale)", "warning");
-            ctx.ui.setStatus("session-search", "");
+            backgroundNotify(ctx, "session-search: sync timed out (index may be stale)", "warning");
+            backgroundStatus(ctx, "");
           } else {
             const changes = formatChanges(syncResult);
             if (changes) {
-              ctx.ui.setStatus(
-                "session-search",
-                `Sessions: ${changes} (${await index.size()} total)`
-              );
-              scheduleTimer(() => ctx.ui.setStatus("session-search", ""), 5e3);
+              const total = await index.size();
+              backgroundStatus(ctx, `Sessions: ${changes} (${total} total)`);
+              scheduleTimer(() => backgroundStatus(ctx, ""), 5e3);
             }
           }
         } catch (err) {
           if (shuttingDown) return;
           if (indexState !== "failed") {
-            ctx.ui.notify(`session-search: initial sync failed: ${err.message}`, "warning");
+            backgroundNotify(ctx, `session-search: initial sync failed: ${err.message}`, "warning");
           }
-          ctx.ui.setStatus("session-search", "");
+          backgroundStatus(ctx, "");
         } finally {
           if (indexState === "warming") indexState = "ready";
         }
@@ -2176,36 +2187,34 @@ ${lines.join("\n")}
     const action = syncAction ?? resolveSyncAction(void 0);
     syncMode = action.mode;
     if (action.mode === "disabled") {
-      ctx.ui.notify(
+      backgroundNotify(
+        ctx,
         "session-search: auto-sync disabled (remove sync.interval for on-demand refresh, or set it > 0 for a timer)",
         "info"
       );
     } else if (action.mode === "on-demand" && action.fallback) {
-      ctx.ui.notify(
-        "session-search: invalid sync.interval, falling back to on-demand refresh",
-        "warning"
-      );
+      backgroundNotify(ctx, "session-search: invalid sync.interval, falling back to on-demand refresh", "warning");
     }
     if (action.mode === "timer") {
       syncTimer = setInterval(async () => {
-        if (shuttingDown || indexState === "failed") return;
+        if (!ctxLive(ctx) || indexState === "failed") return;
         try {
           const result = await sync.run();
           if (shuttingDown) return;
           const changes = formatChanges(result);
           if (changes) {
-            ctx.ui.setStatus(
-              "session-search",
-              `Sessions synced: ${changes} (${await index.size()} total)`
-            );
-            scheduleTimer(() => ctx.ui.setStatus("session-search", ""), 5e3);
+            const total = await index.size();
+            backgroundStatus(ctx, `Sessions synced: ${changes} (${total} total)`);
+            scheduleTimer(() => backgroundStatus(ctx, ""), 5e3);
           }
         } catch {
         }
       }, action.intervalMs);
     }
   }
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", () => shutdown());
+  async function shutdown() {
+    if (shuttingDown) return;
     shuttingDown = true;
     if (syncTimer) {
       clearInterval(syncTimer);
@@ -2220,7 +2229,7 @@ ${lines.join("\n")}
     refresher = null;
     await index?.close().catch(() => {
     });
-  });
+  }
   pi.registerCommand("session-embeddings-setup", {
     description: "Enable semantic embeddings for hybrid search (FTS5 is always on)",
     handler: async (_args, ctx) => {
@@ -2357,7 +2366,7 @@ ${lines.join("\n")}
       }
       try {
         const r = await refresher.run({
-          onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+          onProgress: (msg) => backgroundStatus(ctx, msg),
           onError: notifySyncError(ctx)
         });
         ctx.ui.notify(
@@ -2381,7 +2390,7 @@ ${lines.join("\n")}
       ctx.ui.notify("Re-indexing sessions...", "info");
       try {
         await index.rebuild({
-          onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+          onProgress: (msg) => backgroundStatus(ctx, msg),
           onError: notifySyncError(ctx)
         });
         ctx.ui.notify(

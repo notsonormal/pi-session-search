@@ -20,6 +20,12 @@
   `session_search` and `session_list` answer no longer reads the whole DB.
 - Sessions with no user message are remembered in `session_meta`, so an unchanged one is no longer
   reparsed on every sync.
+- A session that pi disposes without `session_shutdown` no longer crashes pi. pi's
+  `AgentSession.dispose()` marks the extension ctx stale without that event, and in-process
+  sub-agents ended that way. The background sync then called `ctx.ui`, and the throw escaped a
+  floating promise. Background UI calls now check that the ctx is live first (`ctx.hasUI` runs pi's
+  stale check). A stale ctx stops timers and closes the index, as `session_shutdown` does. The
+  progress callbacks of `/session-sync` and `/session-reindex` use the same guard.
 
 ## 1.6.1
 

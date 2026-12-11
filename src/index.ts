@@ -149,29 +149,61 @@ export default function (pi: ExtensionAPI) {
   let syncMode: SyncAction["mode"] = "on-demand";
   let staleAfterMs = DEFAULT_STALE_AFTER_MS;
 
-  // Track one-shot timers so session_shutdown can clear them. Without this,
-  // deferred callbacks fire after teardown, touch ctx.ui, and hit
-  // assertActive() — crashing `pi -p --no-session` on exit. (issue #8)
+  // Track one-shot timers so shutdown can clear them. Without this, deferred
+  // callbacks fire after teardown, touch ctx.ui, and hit assertActive() —
+  // crashing `pi -p --no-session` on exit. (issue #8)
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   let shuttingDown = false;
 
   /**
-   * setTimeout wrapper that registers the handle for shutdown cancellation
-   * and guards the callback against a stale ctx.
+   * setTimeout wrapper that registers the handle for shutdown cancellation.
+   * Callbacks that touch the UI go through backgroundStatus/backgroundNotify.
    */
   function scheduleTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
     const handle = setTimeout(() => {
       pendingTimers.delete(handle);
-      if (shuttingDown) return;
-      try {
-        fn();
-      } catch {
-        // ctx may have gone stale between the shuttingDown check and fn() —
-        // swallow so we don't crash the process on exit.
-      }
+      if (!shuttingDown) fn();
     }, ms);
     pendingTimers.add(handle);
     return handle;
+  }
+
+  /**
+   * True while ctx belongs to a live session; otherwise starts shutdown.
+   * Work that outlives its session must not touch ctx: pi's
+   * AgentSession.dispose() marks the ctx stale without a session_shutdown
+   * event, so a host that disposes a session that way never tells us. Every
+   * ctx getter then throws, and a throw from a timer or worker callback would
+   * escape a floating promise and crash pi. Reading `hasUI` is the cheapest
+   * probe: it runs pi's own stale check (assertActive) and nothing else.
+   */
+  function ctxLive(ctx: any): boolean {
+    if (shuttingDown) return false;
+    try {
+      void ctx.hasUI;
+      return true;
+    } catch {
+      void shutdown();
+      return false;
+    }
+  }
+
+  /** A UI call from background work: skipped on a stale ctx, never throws. */
+  function backgroundUi(ctx: any, call: (ui: any) => void): void {
+    if (!ctxLive(ctx)) return;
+    try {
+      call(ctx.ui);
+    } catch {
+      // A UI error must not crash pi; the status line is cosmetic.
+    }
+  }
+
+  function backgroundStatus(ctx: any, text: string): void {
+    backgroundUi(ctx, (u) => u.setStatus("session-search", text));
+  }
+
+  function backgroundNotify(ctx: any, message: string, level: "info" | "warning" | "error"): void {
+    backgroundUi(ctx, (u) => u.notify(message, level));
   }
 
   /**
@@ -309,7 +341,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   function notifySyncError(ctx: any): (msg: string) => void {
-    return (msg: string) => ctx.ui.notify(`session-search: ${msg}`, "warning");
+    return (msg: string) => backgroundNotify(ctx, `session-search: ${msg}`, "warning");
   }
 
   function formatChanges(r: SyncResult, movedLabel = " moved"): string {
@@ -329,7 +361,7 @@ export default function (pi: ExtensionAPI) {
       indexError = withReloadHint(err.message);
       if (syncTimer) clearInterval(syncTimer);
       syncTimer = null;
-      if (!shuttingDown) ctx.ui.notify(`session-search: ${indexError}`, "error");
+      backgroundNotify(ctx, `session-search: ${indexError}`, "error");
     });
   }
 
@@ -390,7 +422,7 @@ export default function (pi: ExtensionAPI) {
       if (indexState !== "failed") {
         indexState = "failed";
         indexError = err.message;
-        if (!shuttingDown) ctx.ui.notify(`session-search init failed: ${err.message}`, "error");
+        backgroundNotify(ctx, `session-search init failed: ${err.message}`, "error");
       }
       void sessionIndex?.close().catch(() => {});
       sessionIndex = null;
@@ -409,15 +441,9 @@ export default function (pi: ExtensionAPI) {
     const initAction = initialAction ?? resolveInitialSyncAction(DEFAULT_INITIAL_DELAY_MS);
     if (initAction.skip) {
       indexState = "ready";
-      ctx.ui.notify(
-        "session-search: initial sync skipped (set sync.initialDelay >= 0 to enable)",
-        "info",
-      );
+      backgroundNotify(ctx, "session-search: initial sync skipped (set sync.initialDelay >= 0 to enable)", "info");
     } else if (initAction.fallback) {
-      ctx.ui.notify(
-        "session-search: invalid sync.initialDelay, falling back to immediate",
-        "warning",
-      );
+      backgroundNotify(ctx, "session-search: invalid sync.initialDelay, falling back to immediate", "warning");
     }
 
     // The initial sync runs on the index worker; the tools answer from the
@@ -428,7 +454,7 @@ export default function (pi: ExtensionAPI) {
       const runSync = () =>
         Promise.race([
           sync.run({
-            onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+            onProgress: (msg) => backgroundStatus(ctx, msg),
             onError: notifySyncError(ctx),
           }),
           new Promise<null>((resolve) =>
@@ -441,25 +467,23 @@ export default function (pi: ExtensionAPI) {
           const syncResult = await runSync();
           if (shuttingDown) return;
           if (syncResult === null) {
-            ctx.ui.notify("session-search: sync timed out (index may be stale)", "warning");
-            ctx.ui.setStatus("session-search", "");
+            backgroundNotify(ctx, "session-search: sync timed out (index may be stale)", "warning");
+            backgroundStatus(ctx, "");
           } else {
             const changes = formatChanges(syncResult);
             if (changes) {
-              ctx.ui.setStatus(
-                "session-search",
-                `Sessions: ${changes} (${await index.size()} total)`,
-              );
-              scheduleTimer(() => ctx.ui.setStatus("session-search", ""), 5000);
+              const total = await index.size();
+              backgroundStatus(ctx, `Sessions: ${changes} (${total} total)`);
+              scheduleTimer(() => backgroundStatus(ctx, ""), 5000);
             }
           }
         } catch (err: any) {
           if (shuttingDown) return;
           // A worker crash was already reported by openIndex's onCrash.
           if (indexState !== "failed") {
-            ctx.ui.notify(`session-search: initial sync failed: ${err.message}`, "warning");
+            backgroundNotify(ctx, `session-search: initial sync failed: ${err.message}`, "warning");
           }
-          ctx.ui.setStatus("session-search", "");
+          backgroundStatus(ctx, "");
         } finally {
           if (indexState === "warming") indexState = "ready";
         }
@@ -475,30 +499,27 @@ export default function (pi: ExtensionAPI) {
     const action = syncAction ?? resolveSyncAction(undefined);
     syncMode = action.mode;
     if (action.mode === "disabled") {
-      ctx.ui.notify(
+      backgroundNotify(
+        ctx,
         "session-search: auto-sync disabled (remove sync.interval for on-demand refresh, or set it > 0 for a timer)",
         "info",
       );
     } else if (action.mode === "on-demand" && action.fallback) {
-      ctx.ui.notify(
-        "session-search: invalid sync.interval, falling back to on-demand refresh",
-        "warning",
-      );
+      backgroundNotify(ctx, "session-search: invalid sync.interval, falling back to on-demand refresh", "warning");
     }
 
     if (action.mode === "timer") {
       syncTimer = setInterval(async () => {
-        if (shuttingDown || indexState === "failed") return;
+        // ctxLive also catches a disposed session that never got session_shutdown.
+        if (!ctxLive(ctx) || indexState === "failed") return;
         try {
           const result = await sync.run();
           if (shuttingDown) return;
           const changes = formatChanges(result);
           if (changes) {
-            ctx.ui.setStatus(
-              "session-search",
-              `Sessions synced: ${changes} (${await index.size()} total)`,
-            );
-            scheduleTimer(() => ctx.ui.setStatus("session-search", ""), 5000);
+            const total = await index.size();
+            backgroundStatus(ctx, `Sessions synced: ${changes} (${total} total)`);
+            scheduleTimer(() => backgroundStatus(ctx, ""), 5000);
           }
         } catch {
           // Silent — don't spam on background sync failures
@@ -507,7 +528,11 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", () => shutdown());
+
+  /** Stop timers and close the index. Runs once, on session_shutdown or a stale ctx. */
+  async function shutdown(): Promise<void> {
+    if (shuttingDown) return;
     shuttingDown = true;
     if (syncTimer) {
       clearInterval(syncTimer);
@@ -521,7 +546,7 @@ export default function (pi: ExtensionAPI) {
     sessionIndex = null;
     refresher = null;
     await index?.close().catch(() => {});
-  });
+  }
 
   // ------------------------------------------------------------------
   // Setup command
@@ -686,7 +711,7 @@ export default function (pi: ExtensionAPI) {
       try {
         // Through the refresher: joins a sync in flight and counts as a refresh.
         const r = await refresher.run({
-          onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+          onProgress: (msg) => backgroundStatus(ctx, msg),
           onError: notifySyncError(ctx),
         });
         ctx.ui.notify(
@@ -715,7 +740,7 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify("Re-indexing sessions...", "info");
       try {
         await index.rebuild({
-          onProgress: (msg) => ctx.ui.setStatus("session-search", msg),
+          onProgress: (msg) => backgroundStatus(ctx, msg),
           onError: notifySyncError(ctx),
         });
         ctx.ui.notify(
