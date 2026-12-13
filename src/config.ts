@@ -86,6 +86,12 @@ export interface Config {
    * `~/.pi/agent/sessions-archive`).
    */
   archiveDir?: string;
+  /** Explicit Antigravity brain root directories (overrides default ~/.gemini/antigravity-cli/brain and ~/.gemini/antigravity/brain). */
+  antigravityDirs?: string[];
+  /** Enable Antigravity session discovery (default true). */
+  antigravityEnabled?: boolean;
+  /** Include Antigravity subagent sessions (default false). */
+  includeSubagents?: boolean;
   /** Optional sync configuration — controls periodic re-sync behaviour. */
   sync?: SyncConfig;
   /** Optional primer configuration — controls session-primer injection at session_start. */
@@ -119,6 +125,12 @@ export interface ConfigFile {
    * @see Config.archiveDir
    */
   archiveDir?: string;
+  /** Explicit Antigravity brain root directories. */
+  antigravityDirs?: string[];
+  /** Enable Antigravity session discovery (default true). */
+  antigravityEnabled?: boolean;
+  /** Include Antigravity subagent sessions (default false). */
+  includeSubagents?: boolean;
   /** Nested sync settings. */
   sync?: {
     /** Interval in ms; unset = on-demand refresh; -1 disables auto-sync; other non-positive values fall back to default. */
@@ -257,11 +269,24 @@ export function loadConfig(cwd?: string): Config | null {
   if (typeof rawDisableForChild === "boolean") syncFields.disableForChild = rawDisableForChild;
   if (Object.keys(syncFields).length > 0) syncCfg = syncFields;
 
+  const antigravityDirs = Array.isArray(file.antigravityDirs)
+    ? file.antigravityDirs
+        .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        .map((d) => d.trim())
+    : undefined;
+  const antigravityEnabled =
+    typeof file.antigravityEnabled === "boolean" ? file.antigravityEnabled : undefined;
+  const includeSubagents =
+    typeof file.includeSubagents === "boolean" ? file.includeSubagents : undefined;
+
   return {
     extraSessionDirs: file.extraSessionDirs ?? [],
     extraArchiveDirs: file.extraArchiveDirs ?? [],
     sessionDir: typeof file.sessionDir === "string" && file.sessionDir ? file.sessionDir : undefined,
     archiveDir: typeof file.archiveDir === "string" && file.archiveDir ? file.archiveDir : undefined,
+    antigravityDirs,
+    antigravityEnabled,
+    includeSubagents,
     sync: syncCfg,
     primer: file.primer,
     embedder: file.embedder,
@@ -273,4 +298,68 @@ export function saveConfig(file: ConfigFile, cwd?: string): void {
   const configFile = getConfigPath(cwd);
   mkdirSync(dirname(configFile), { recursive: true });
   writeFileSync(configFile, JSON.stringify(file, null, 2), "utf8");
+}
+
+// ─── Sync policy resolution ──────────────────────────────────────────
+
+/**
+ * How the index stays fresh after the startup sync.
+ *
+ * - `on-demand`: no timer; the tools refresh first when the index is stale.
+ * - `timer`: a periodic sync every `intervalMs` (no on-demand refresh).
+ * - `disabled`: neither; only the startup sync and /session-sync.
+ */
+export type SyncAction =
+  | { mode: "on-demand"; fallback?: boolean }
+  | { mode: "timer"; intervalMs: number }
+  | { mode: "disabled" };
+
+/**
+ * Map the raw `sync.interval` config value to a sync mode.
+ *
+ * - `undefined` → on-demand, silently (the default)
+ * - `-1` → disabled
+ * - `> 0` → timer every N ms (the pre-on-demand behaviour, kept on request)
+ * - other ≤ 0 → on-demand with `fallback: true` (warn)
+ */
+export function resolveSyncAction(rawInterval?: number): SyncAction {
+  if (rawInterval === undefined) return { mode: "on-demand" };
+  if (rawInterval === -1) return { mode: "disabled" };
+  if (rawInterval <= 0) return { mode: "on-demand", fallback: true };
+  return { mode: "timer", intervalMs: rawInterval };
+}
+
+/**
+ * Map the raw `sync.staleAfter` config value to the on-demand threshold.
+ *
+ * - `undefined` → default, silently
+ * - `>= 0` → that many ms (0 refreshes before every call)
+ * - `< 0` → default with `fallback: true` (warn)
+ */
+export function resolveStaleAfter(raw?: number): { staleAfterMs: number; fallback?: boolean } {
+  if (raw === undefined) return { staleAfterMs: DEFAULT_STALE_AFTER_MS };
+  if (raw < 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS, fallback: true };
+  return { staleAfterMs: raw };
+}
+
+/**
+ * Resolve the initial startup sync delay and return the action.
+ *
+ * - `undefined` → silent default immediate (no warning)
+ * - `-1` → `{ skip: true }` (no initial sync)
+ * - `>= 0` → `{ skip: false, delayMs: <value> }` (sync after N ms, 0 = immediate)
+ * - other < 0 → `{ skip: false, delayMs: DEFAULT, fallback: true }` (warn + default)
+ */
+export function resolveInitialSyncAction(rawDelay?: number): {
+  skip: boolean;
+  delayMs?: number;
+  fallback?: boolean;
+} {
+  if (rawDelay === undefined)
+    return { skip: false, delayMs: DEFAULT_INITIAL_DELAY_MS };
+  if (rawDelay === -1) return { skip: true };
+  if (rawDelay < 0) {
+    return { skip: false, delayMs: DEFAULT_INITIAL_DELAY_MS, fallback: true };
+  }
+  return { skip: false, delayMs: rawDelay };
 }

@@ -8,14 +8,25 @@ import {
   DEFAULT_INITIAL_DELAY_MS,
   DEFAULT_STALE_AFTER_MS,
   ON_DEMAND_WAIT_MS,
+  resolveSyncAction,
+  resolveStaleAfter,
+  resolveInitialSyncAction,
 } from "./config";
-import type { Config } from "./config";
+import type { Config, SyncAction } from "./config";
+export { resolveSyncAction, resolveStaleAfter, resolveInitialSyncAction };
+export type { SyncAction };
 import { createIndexService, spawnIndexWorker } from "./index-service";
 import type { IndexOptions, IndexService, SyncResult } from "./index-service";
-import { readSessionConversation } from "./reader";
 import { Refresher } from "./refresher";
+import {
+  REFRESH_PENDING_NOTE,
+  executeSessionList,
+  executeSessionRead,
+  executeSessionSearch,
+  getAllowedSessionRoots,
+} from "./tools";
+import type { ToolRuntimeContext } from "./tools";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { truncate, pathToSlug, formatRelativeDate } from "./utils";
 
@@ -44,82 +55,9 @@ export function _setIndexWorkerEnabled(enabled: boolean, file = INDEX_WORKER_FIL
  */
 type IndexState = "off" | "loading" | "warming" | "ready" | "failed";
 
-const WARMING_NOTE =
-  "Note: session index warming (initial sync still running), so results may be incomplete.";
-
-const REFRESH_PENDING_NOTE =
-  "Note: session index refresh still running, so the newest sessions may be missing.";
-
 /** "<cause>. Run /reload to restart indexing." without doubling a trailing period. */
 function withReloadHint(cause: string): string {
   return `${cause.replace(/\.$/, "")}. Run /reload to restart indexing.`;
-}
-
-/** Build a text tool result; one details type keeps every return path assignable. */
-function textResult(text: string, details: Record<string, unknown> = {}) {
-  return { content: [{ type: "text" as const, text }], details };
-}
-
-/**
- * How the index stays fresh after the startup sync.
- *
- * - `on-demand`: no timer; the tools refresh first when the index is stale.
- * - `timer`: a periodic sync every `intervalMs` (no on-demand refresh).
- * - `disabled`: neither; only the startup sync and /session-sync.
- */
-export type SyncAction =
-  | { mode: "on-demand"; fallback?: boolean }
-  | { mode: "timer"; intervalMs: number }
-  | { mode: "disabled" };
-
-/**
- * Map the raw `sync.interval` config value to a sync mode.
- *
- * - `undefined` → on-demand, silently (the default)
- * - `-1` → disabled
- * - `> 0` → timer every N ms (the pre-on-demand behaviour, kept on request)
- * - other ≤ 0 → on-demand with `fallback: true` (warn)
- */
-export function resolveSyncAction(rawInterval?: number): SyncAction {
-  if (rawInterval === undefined) return { mode: "on-demand" };
-  if (rawInterval === -1) return { mode: "disabled" };
-  if (rawInterval <= 0) return { mode: "on-demand", fallback: true };
-  return { mode: "timer", intervalMs: rawInterval };
-}
-
-/**
- * Map the raw `sync.staleAfter` config value to the on-demand threshold.
- *
- * - `undefined` → default, silently
- * - `>= 0` → that many ms (0 refreshes before every tool call)
- * - `< 0` → default with `fallback: true` (warn)
- */
-export function resolveStaleAfter(raw?: number): { staleAfterMs: number; fallback?: boolean } {
-  if (raw === undefined) return { staleAfterMs: DEFAULT_STALE_AFTER_MS };
-  if (raw < 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS, fallback: true };
-  return { staleAfterMs: raw };
-}
-
-/**
- * Resolve the initial startup sync delay and return the action.
- *
- * - `undefined` → silent default immediate (no warning)
- * - `-1` → `{ skip: true }` (no initial sync)
- * - `>= 0` → `{ skip: false, delayMs: <value> }` (sync after N ms, 0 = immediate)
- * - other < 0 → `{ skip: false, delayMs: DEFAULT, fallback: true }` (warn + default)
- */
-export function resolveInitialSyncAction(rawDelay?: number): {
-  skip: boolean;
-  delayMs?: number;
-  fallback?: boolean;
-} {
-  if (rawDelay === undefined)
-    return { skip: false, delayMs: DEFAULT_INITIAL_DELAY_MS };
-  if (rawDelay === -1) return { skip: true };
-  if (rawDelay < 0) {
-    return { skip: false, delayMs: DEFAULT_INITIAL_DELAY_MS, fallback: true };
-  }
-  return { skip: false, delayMs: rawDelay };
 }
 
 /**
@@ -384,6 +322,9 @@ export default function (pi: ExtensionAPI) {
           extraArchiveDirs: config?.extraArchiveDirs ?? [],
           sessionDir: config?.sessionDir,
           archiveDir: config?.archiveDir,
+          antigravityDirs: config?.antigravityDirs,
+          antigravityEnabled: config?.antigravityEnabled,
+          includeSubagents: config?.includeSubagents,
           embedder: config?.embedder,
           fusion: config?.fusion,
         },
@@ -755,6 +696,17 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ------------------------------------------------------------------
+  // Shared tool runtime context
+  // ------------------------------------------------------------------
+
+  const toolCtx: ToolRuntimeContext = {
+    getUsableIndex: usableIndex,
+    isWarming: () => indexState === "warming",
+    refreshBeforeAnswer,
+    getAllowedRoots: () => getAllowedSessionRoots(currentConfig),
+  };
+
+  // ------------------------------------------------------------------
   // Tool: session_search
   // ------------------------------------------------------------------
 
@@ -762,12 +714,13 @@ export default function (pi: ExtensionAPI) {
     name: "session_search",
     label: "Session Search",
     description:
-      "Semantic search over past pi sessions. Returns summaries of the most relevant sessions for a natural language query. Use to find previous work, decisions, debugging sessions, or code changes.",
+      "Semantic and keyword search over past pi and Antigravity (agy) coding sessions. Returns summaries of the most relevant sessions for a natural language query. Use to find previous work, decisions, debugging sessions, or code changes.",
     promptSnippet:
-      "Semantic search over past pi sessions — find previous work, decisions, and context by topic.",
+      "Semantic search over past pi and Antigravity sessions — find previous work, decisions, and context by topic.",
     promptGuidelines: [
       "Use session_search to find past coding sessions relevant to the current task (e.g. 'when did we refactor the auth module', 'previous work on Lambda timeouts').",
       "Pass the optional `project` parameter to limit search to a single project — use a substring of the project path or slug (e.g. 'pi-session-search').",
+      "Pass the optional `source` parameter ('pi' or 'agy') to filter by session source.",
       "Use session_list for browsing by date/project. Use session_read to dive into a specific session.",
     ],
     parameters: Type.Object({
@@ -778,6 +731,11 @@ export default function (pi: ExtensionAPI) {
             "Filter by project name or path substring (matches projectSlug or cwd, same semantics as session_list)",
         })
       ),
+      source: Type.Optional(
+        Type.Union([Type.Literal("pi"), Type.Literal("agy")], {
+          description: 'Filter by session source: "pi" or "agy"',
+        })
+      ),
       limit: Type.Optional(
         Type.Number({
           description: "Max results to return (default 10, max 25)",
@@ -785,55 +743,9 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      const index = usableIndex();
-      if (typeof index === "string") return textResult(index);
-      const refreshNote = await refreshBeforeAnswer();
-      const warming = indexState === "warming";
-      const note = warming ? `${WARMING_NOTE}\n\n` : refreshNote;
-
-      const limit = Math.min(params.limit ?? 10, 25);
-
       try {
-        const indexSize = await index.size();
-        if (indexSize === 0) {
-          return textResult(
-            warming
-              ? "Session index warming: no sessions indexed yet. Try again in a moment."
-              : "Session index is empty.",
-          );
-        }
-
-        const results = await index.search(params.query, limit, params.project);
-
-        if (results.length === 0) {
-          const scope = params.project ? ` in project "${params.project}"` : "";
-          return textResult(`${note}No relevant sessions found for: "${params.query}"${scope}`);
-        }
-
-        const home = process.env.HOME || "";
-        const output = results
-          .map((r, i) => {
-            const score = (r.score * 100).toFixed(1);
-            const displayFile = r.session.file.replace(home, "~");
-            return [
-              `### ${i + 1}. ${r.session.name || truncate(r.session.firstUserMessage, 80)} (${score}% match)`,
-              `File: ${displayFile}`,
-              `ID: ${r.session.id}`,
-              `Date: ${r.session.startedAt.split("T")[0]} | CWD: ${r.session.cwd}`,
-              r.summary,
-            ].join("\n");
-          })
-          .join("\n\n---\n\n");
-
-        const scopeNote = params.project ? ` scoped to "${params.project}"` : "";
-        const header = `${note}Found ${results.length} sessions for "${params.query}"${scopeNote} (${indexSize} sessions indexed):\n\n`;
-
-        return textResult(header + output, {
-          resultCount: results.length,
-          indexSize,
-          project: params.project,
-          warming,
-        });
+        const res = await executeSessionSearch(params, toolCtx);
+        return { content: res.content, details: res.details };
       } catch (err: any) {
         throw new Error(`session-search failed: ${err.message}`);
       }
@@ -848,12 +760,17 @@ export default function (pi: ExtensionAPI) {
     name: "session_list",
     label: "Session List",
     description:
-      "List past pi sessions with optional filters by project, date range, or archive status. Returns session metadata and summaries.",
+      "List past pi and Antigravity (agy) sessions with optional filters by project, source, date range, or archive status. Returns session metadata and summaries.",
     promptSnippet:
-      "List/filter past pi sessions by project, date, or archive status.",
+      "List/filter past pi and Antigravity sessions by project, source, date, or archive status.",
     parameters: Type.Object({
       project: Type.Optional(
         Type.String({ description: "Filter by project name or path substring" })
+      ),
+      source: Type.Optional(
+        Type.Union([Type.Literal("pi"), Type.Literal("agy")], {
+          description: 'Filter by session source: "pi" or "agy"',
+        })
       ),
       after: Type.Optional(
         Type.String({
@@ -873,52 +790,8 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      const index = usableIndex();
-      if (typeof index === "string") return textResult(index);
-      const refreshNote = await refreshBeforeAnswer();
-      const warming = indexState === "warming";
-      const note = warming ? `${WARMING_NOTE}\n\n` : refreshNote;
-
-      const indexSize = await index.size();
-      if (indexSize === 0) {
-        return textResult(
-          warming
-            ? "Session index warming: no sessions indexed yet. Try again in a moment."
-            : "Session index is empty.",
-        );
-      }
-
-      const limit = Math.min(params.limit ?? 20, 50);
-      const sessions = await index.list({
-        project: params.project,
-        after: params.after,
-        before: params.before,
-        archived: params.archived,
-        limit,
-      });
-
-      if (sessions.length === 0) {
-        return textResult(`${note}No sessions match the filters.`);
-      }
-
-      const home = process.env.HOME || "";
-      const output = sessions
-        .map((s, i) => {
-          const name = s.name || truncate(s.firstUserMessage, 60);
-          const date = s.startedAt.split("T")[0];
-          const tools = s.toolCalls
-            .slice(0, 3)
-            .map((t) => t.name)
-            .join(", ");
-          const arch = s.archived ? " (archived)" : "";
-          const displayFile = s.file.replace(home, "~");
-          return `${i + 1}. **${name}** — ${date}${arch}\n   CWD: ${s.cwd} | ${s.userMessageCount} msgs | Tools: ${tools}\n   File: ${displayFile}`;
-        })
-        .join("\n\n");
-
-      const header = `${note}${sessions.length} sessions (${indexSize} total indexed):\n\n`;
-
-      return textResult(header + output, { resultCount: sessions.length, warming });
+      const res = await executeSessionList(params, toolCtx);
+      return { content: res.content, details: res.details };
     },
   });
 
@@ -930,9 +803,9 @@ export default function (pi: ExtensionAPI) {
     name: "session_read",
     label: "Session Read",
     description:
-      "Read the full conversation from a past pi session. Provide the session file path or session ID. Supports pagination for large sessions.",
+      "Read the full conversation from a past pi or Antigravity (agy) session. Provide the session file path or session ID. Supports pagination for large sessions.",
     promptSnippet:
-      "Read the full conversation from a specific past pi session by file path or ID.",
+      "Read the full conversation from a specific past pi or Antigravity session by file path or ID.",
     parameters: Type.Object({
       session: Type.String({
         description: "Session file path (from session_search/session_list results) or session UUID",
@@ -954,54 +827,8 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_toolCallId, params) {
-      // Resolve file path
-      let filePath = params.session;
-
-      // If it looks like a UUID, try to find it in the index
-      if (!filePath.endsWith(".jsonl") && !filePath.includes("/")) {
-        const index = usableIndex();
-        if (typeof index === "string") return textResult(index);
-        const refreshNote = await refreshBeforeAnswer();
-        const entry = await index.get(filePath);
-        if (entry) {
-          filePath = entry.session.file;
-        } else {
-          const pending = indexState === "warming" ? WARMING_NOTE : refreshNote.trim();
-          const note = pending ? `\n\n${pending}` : "";
-          return textResult(
-            `Session not found: "${params.session}". Use session_search or session_list to find the session file path.${note}`,
-          );
-        }
-      }
-
-      // Expand ~
-      if (filePath.startsWith("~")) {
-        filePath = filePath.replace("~", process.env.HOME || "");
-      }
-
-      // Path traversal guard: ensure the resolved path is within known session directories
-      const home = process.env.HOME || "";
-      const allowedRoots = [
-        resolve(home, ".pi", "agent", "sessions"),
-        resolve(home, ".pi", "agent", "sessions-archive"),
-        ...(currentConfig?.extraSessionDirs ?? []).map((d) => resolve(d)),
-        ...(currentConfig?.extraArchiveDirs ?? []).map((d) => resolve(d)),
-      ];
-      const resolvedPath = resolve(filePath);
-      if (!allowedRoots.some((root) => resolvedPath.startsWith(root + "/") || resolvedPath === root)) {
-        return textResult(
-          `Access denied: path "${filePath}" is outside the allowed session directories.`,
-        );
-      }
-
-      const limit = Math.min(params.limit ?? 50, 100);
-      const output = readSessionConversation(filePath, {
-        offset: params.offset ?? 0,
-        limit,
-        includeTools: params.include_tools ?? false,
-      });
-
-      return textResult(output, { file: filePath });
+      const res = await executeSessionRead(params, toolCtx);
+      return { content: res.content, details: res.details };
     },
   });
 }

@@ -67,6 +67,17 @@ export function pathToSlug(cwd: string): string {
   return rel.replace(/\//g, "-");
 }
 
+/**
+ * Encode a working directory using pi's `--<slug>--` project directory naming
+ * convention (e.g. `/workspace/foo` → `--workspace-foo--`).
+ */
+export function cwdToProjectSlug(cwd: string): string {
+  const trimmed = cwd.trim();
+  if (!trimmed) return "unknown";
+  const normalized = trimmed.length > 1 ? trimmed.replace(/[/\\]+$/, "") : trimmed;
+  return `--${normalized.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
 import type { ParsedSession } from "./parser";
 
 /** Build a display summary for a session. */

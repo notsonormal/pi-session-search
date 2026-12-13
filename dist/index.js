@@ -77,11 +77,17 @@ function loadConfig(cwd) {
   if (typeof rawStaleAfter === "number") syncFields.staleAfter = rawStaleAfter;
   if (typeof rawDisableForChild === "boolean") syncFields.disableForChild = rawDisableForChild;
   if (Object.keys(syncFields).length > 0) syncCfg = syncFields;
+  const antigravityDirs = Array.isArray(file.antigravityDirs) ? file.antigravityDirs.filter((d) => typeof d === "string" && d.trim().length > 0).map((d) => d.trim()) : void 0;
+  const antigravityEnabled = typeof file.antigravityEnabled === "boolean" ? file.antigravityEnabled : void 0;
+  const includeSubagents = typeof file.includeSubagents === "boolean" ? file.includeSubagents : void 0;
   return {
     extraSessionDirs: file.extraSessionDirs ?? [],
     extraArchiveDirs: file.extraArchiveDirs ?? [],
     sessionDir: typeof file.sessionDir === "string" && file.sessionDir ? file.sessionDir : void 0,
     archiveDir: typeof file.archiveDir === "string" && file.archiveDir ? file.archiveDir : void 0,
+    antigravityDirs,
+    antigravityEnabled,
+    includeSubagents,
     sync: syncCfg,
     primer: file.primer,
     embedder: file.embedder,
@@ -92,6 +98,26 @@ function saveConfig(file, cwd) {
   const configFile = getConfigPath(cwd);
   mkdirSync(dirname(configFile), { recursive: true });
   writeFileSync(configFile, JSON.stringify(file, null, 2), "utf8");
+}
+function resolveSyncAction(rawInterval) {
+  if (rawInterval === void 0) return { mode: "on-demand" };
+  if (rawInterval === -1) return { mode: "disabled" };
+  if (rawInterval <= 0) return { mode: "on-demand", fallback: true };
+  return { mode: "timer", intervalMs: rawInterval };
+}
+function resolveStaleAfter(raw) {
+  if (raw === void 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS };
+  if (raw < 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS, fallback: true };
+  return { staleAfterMs: raw };
+}
+function resolveInitialSyncAction(rawDelay) {
+  if (rawDelay === void 0)
+    return { skip: false, delayMs: DEFAULT_INITIAL_DELAY_MS };
+  if (rawDelay === -1) return { skip: true };
+  if (rawDelay < 0) {
+    return { skip: false, delayMs: DEFAULT_INITIAL_DELAY_MS, fallback: true };
+  }
+  return { skip: false, delayMs: rawDelay };
 }
 
 // src/index-service.ts
@@ -311,217 +337,25 @@ var OllamaEmbedder = class {
 };
 
 // src/fts-index.ts
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 import { mkdirSync as mkdirSync2, statSync as statSync2 } from "node:fs";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 
 // src/parser.ts
-import { readFileSync as readFileSync2, readdirSync, existsSync as existsSync2, openSync, readSync, closeSync } from "node:fs";
-import { join as join2, basename, dirname as dirname2 } from "node:path";
-function getDefaultSessionDir() {
-  return process.env.PI_SESSION_DIR || join2(process.env.HOME || "~", ".pi", "agent", "sessions");
-}
-function getDefaultArchiveDir() {
-  return process.env.PI_SESSION_ARCHIVE_DIR || join2(process.env.HOME || "~", ".pi", "agent", "sessions-archive");
-}
-function discoverSessionFiles(extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir) {
-  const sDirs = [sessionDir ?? getDefaultSessionDir(), ...extraSessionDirs];
-  const aDirs = [archiveDir ?? getDefaultArchiveDir(), ...extraArchiveDirs];
-  const results = [];
-  for (const dir of sDirs) {
-    if (!existsSync2(dir)) continue;
-    for (const entry of walkJsonl(dir)) {
-      results.push({ file: entry, archived: false });
-    }
-  }
-  for (const dir of aDirs) {
-    if (!existsSync2(dir)) continue;
-    for (const entry of walkJsonl(dir)) {
-      results.push({ file: entry, archived: true });
-    }
-  }
-  return results;
-}
-function walkJsonl(dir) {
-  const files = [];
-  try {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join2(dir, entry.name);
-      if (entry.isDirectory()) {
-        files.push(...walkJsonl(full));
-      } else if (entry.name.endsWith(".jsonl") && entry.name !== "pins.json" && entry.name !== "active-sessions.json") {
-        files.push(full);
-      }
-    }
-  } catch {
-  }
-  return files;
-}
-function readSessionId(file) {
-  try {
-    const fd = openSync(file, "r");
-    try {
-      const buf = Buffer.alloc(1024);
-      const bytesRead = readSync(fd, buf, 0, 1024, 0);
-      const firstLine = buf.toString("utf8", 0, bytesRead).split("\n")[0];
-      if (!firstLine) return null;
-      const obj = JSON.parse(firstLine.replace(/^\uFEFF/, "").trim());
-      return obj.type === "session" ? obj.id : null;
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return null;
-  }
-}
-var MAX_ASSISTANT_TEXT = 5e4;
-function cleanLine(line) {
-  return line.replace(/^\uFEFF/, "").trim();
-}
-function parseSession(file, archived) {
-  let raw;
-  try {
-    raw = readFileSync2(file, "utf8");
-  } catch {
-    return null;
-  }
-  const lines = raw.trim().split("\n");
-  if (lines.length === 0) return null;
-  let header = null;
-  const entries = [];
-  for (const line of lines) {
-    const cleaned = cleanLine(line);
-    if (!cleaned) continue;
-    try {
-      const obj = JSON.parse(cleaned);
-      if (obj.type === "session") {
-        header = obj;
-      } else {
-        entries.push(obj);
-      }
-    } catch {
-    }
-  }
-  if (!header) return null;
-  const parentDir = basename(dirname2(file));
-  const projectSlug = parentDir.startsWith("--") ? parentDir : "unknown";
-  const models = /* @__PURE__ */ new Set();
-  const toolCallMap = /* @__PURE__ */ new Map();
-  const filesRead = /* @__PURE__ */ new Set();
-  const filesModified = /* @__PURE__ */ new Set();
-  const userMessages = [];
-  const compactionSummaries = [];
-  const branchSummaries = [];
-  let assistantText = "";
-  let name;
-  let lastTimestamp = header.timestamp;
-  let totalCost = 0;
-  let totalTokens = 0;
-  let userMsgCount = 0;
-  let assistantMsgCount = 0;
-  for (const entry of entries) {
-    if (entry.timestamp) lastTimestamp = entry.timestamp;
-    switch (entry.type) {
-      case "message": {
-        const msg = entry.message;
-        if (!msg) break;
-        if (msg.role === "user") {
-          userMsgCount++;
-          const text = extractTextContent(msg.content);
-          if (text) userMessages.push(text);
-        }
-        if (msg.role === "assistant") {
-          assistantMsgCount++;
-          if (msg.provider && msg.model) {
-            models.add(`${msg.provider}/${msg.model}`);
-          }
-          if (msg.usage) {
-            totalCost += msg.usage.cost?.total ?? 0;
-            totalTokens += msg.usage.totalTokens ?? 0;
-          }
-          if (Array.isArray(msg.content)) {
-            for (const block of msg.content) {
-              if (block.type === "text" && assistantText.length < MAX_ASSISTANT_TEXT) {
-                assistantText += block.text + "\n";
-              }
-              if (block.type === "toolCall") {
-                const name2 = block.name;
-                toolCallMap.set(name2, (toolCallMap.get(name2) ?? 0) + 1);
-              }
-            }
-          }
-        }
-        if (msg.role === "toolResult") {
-          const tn = msg.toolName;
-          if (tn === "read" || tn === "lsp_hover" || tn === "lsp_definition") {
-            const path = extractPathFromToolResult(entry, msg);
-            if (path) filesRead.add(path);
-          }
-          if (tn === "write" || tn === "edit") {
-            const path = extractPathFromToolResult(entry, msg);
-            if (path) filesModified.add(path);
-          }
-        }
-        break;
-      }
-      case "model_change":
-        if (entry.provider && entry.modelId) {
-          models.add(`${entry.provider}/${entry.modelId}`);
-        }
-        break;
-      case "compaction":
-        if (entry.summary) compactionSummaries.push(entry.summary);
-        break;
-      case "branch_summary":
-        if (entry.summary) branchSummaries.push(entry.summary);
-        break;
-      case "session_info":
-        if (entry.name) name = entry.name;
-        break;
-    }
-  }
-  const toolCalls = Array.from(toolCallMap.entries()).map(([name2, count]) => ({ name: name2, count })).sort((a, b) => b.count - a.count);
-  return {
-    file,
-    id: header.id,
-    startedAt: header.timestamp,
-    endedAt: lastTimestamp,
-    cwd: header.cwd,
-    name,
-    archived,
-    projectSlug,
-    models: Array.from(models),
-    userMessageCount: userMsgCount,
-    assistantMessageCount: assistantMsgCount,
-    toolCalls,
-    filesRead: Array.from(filesRead).slice(0, 100),
-    filesModified: Array.from(filesModified).slice(0, 100),
-    firstUserMessage: userMessages[0] ?? "",
-    userMessages,
-    assistantText: assistantText.slice(0, MAX_ASSISTANT_TEXT),
-    compactionSummaries,
-    branchSummaries,
-    totalCost,
-    totalTokens
-  };
-}
-function extractTextContent(content) {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
-  }
-  return "";
-}
-function extractPathFromToolResult(_entry, msg) {
-  if (msg.details?.path) return msg.details.path;
-  if (msg.details?.diff) {
-    const match = msg.details.diff?.match?.(/^  \d+ (.*)/m);
-    if (match) return match[1];
-  }
-  if (msg.toolName === "read" && msg.content?.[0]?.text) {
-  }
-  return null;
-}
+import { readFileSync as readFileSync3, readdirSync as readdirSync2, existsSync as existsSync3, openSync, readSync, closeSync } from "node:fs";
+import { join as join3, basename as basename2, dirname as dirname3 } from "node:path";
+
+// src/sources/agy.ts
+import {
+  existsSync as existsSync2,
+  readdirSync,
+  readFileSync as readFileSync2,
+  statSync
+} from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { basename, delimiter, dirname as dirname2, join as join2, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 
 // src/utils.ts
 import { homedir as homedir2 } from "node:os";
@@ -566,6 +400,12 @@ function pathToSlug(cwd) {
   const rel = cwd.startsWith(home) ? cwd.slice(home.length + 1) : cwd;
   return rel.replace(/\//g, "-");
 }
+function cwdToProjectSlug(cwd) {
+  const trimmed = cwd.trim();
+  if (!trimmed) return "unknown";
+  const normalized = trimmed.length > 1 ? trimmed.replace(/[/\\]+$/, "") : trimmed;
+  return `--${normalized.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
 function buildSummary(s) {
   const lines = [];
   const name = s.name || truncate2(s.firstUserMessage, 80);
@@ -599,13 +439,804 @@ Compaction summaries:`);
   return lines.join("\n");
 }
 
+// src/sources/agy.ts
+var MAX_ASSISTANT_TEXT = 5e4;
+var AGY_ENTRY_TYPES = /* @__PURE__ */ new Set([
+  "USER_INPUT",
+  "PLANNER_RESPONSE",
+  "CHECKPOINT",
+  "GENERIC",
+  "SYSTEM_MESSAGE"
+]);
+function currentHome() {
+  return process.env.HOME || homedir3();
+}
+function expandHome(p) {
+  const home = currentHome();
+  if (p === "~") return home;
+  if (p.startsWith("~/")) return join2(home, p.slice(2));
+  return p;
+}
+function cleanLine(line) {
+  return line.replace(/^\uFEFF/, "").trim();
+}
+function getDefaultAntigravityDirs() {
+  const home = currentHome();
+  return [
+    join2(home, ".gemini", "antigravity-cli", "brain"),
+    join2(home, ".gemini", "antigravity", "brain")
+  ];
+}
+function resolveAntigravityDirs(options) {
+  if (options?.antigravityEnabled === false) return [];
+  let rawDirs;
+  if (options?.antigravityDirs !== void 0) {
+    rawDirs = options.antigravityDirs;
+  } else if (process.env.ANTIGRAVITY_BRAIN_DIRS) {
+    const envDirs = process.env.ANTIGRAVITY_BRAIN_DIRS.split(delimiter).map((s) => s.trim()).filter(Boolean);
+    if (envDirs.length > 0) rawDirs = envDirs;
+  }
+  if (rawDirs === void 0) {
+    if (options?.sessionDir !== void 0 || Boolean(process.env.PI_SESSION_DIR)) {
+      return [];
+    }
+    rawDirs = getDefaultAntigravityDirs();
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const resolved = [];
+  for (const dir of rawDirs) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const abs = resolve(expandHome(trimmed));
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    resolved.push(abs);
+  }
+  return resolved;
+}
+function isAgyTranscriptPath(file) {
+  const logsDir = dirname2(file);
+  const sysGenDir = dirname2(logsDir);
+  return basename(file) === "transcript.jsonl" && basename(logsDir) === "logs" && basename(sysGenDir) === ".system_generated";
+}
+function agySessionIdFromPath(file) {
+  if (!isAgyTranscriptPath(file)) return null;
+  const id = basename(dirname2(dirname2(dirname2(file))));
+  if (!id || id === "." || id === "/") return null;
+  return id;
+}
+function isAgyTranscriptContent(entries) {
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry;
+    if (typeof rec.type === "string" && AGY_ENTRY_TYPES.has(rec.type)) return true;
+    if (typeof rec.step_index === "number" && typeof rec.created_at === "string") return true;
+  }
+  return false;
+}
+var META_SELECT_COLS = "conversation_id, title, workspace_uris, agent_name, parent_conversation_id, nesting_depth";
+function parseWorkspaceUris(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((u) => typeof u === "string" && u.trim().length > 0);
+    }
+  } catch {
+  }
+  return [];
+}
+function rowToMeta(r) {
+  return {
+    conversationId: String(r.conversation_id ?? ""),
+    title: typeof r.title === "string" ? r.title : String(r.title ?? ""),
+    workspaceUris: parseWorkspaceUris(r.workspace_uris),
+    agentName: typeof r.agent_name === "string" ? r.agent_name : String(r.agent_name ?? ""),
+    parentConversationId: typeof r.parent_conversation_id === "string" ? r.parent_conversation_id : String(r.parent_conversation_id ?? ""),
+    nestingDepth: Number(r.nesting_depth ?? 0) || 0
+  };
+}
+function queryMetaRows(db, whereId) {
+  const suffix = whereId !== void 0 ? " WHERE conversation_id = ? LIMIT 1" : "";
+  for (const table of ["conversation_summaries", "conversations"]) {
+    try {
+      const stmt = db.prepare(`SELECT ${META_SELECT_COLS} FROM ${table}${suffix}`);
+      return whereId !== void 0 ? stmt.all(whereId) : stmt.all();
+    } catch {
+    }
+  }
+  return [];
+}
+function loadAgyMetadataMap(brainRoot) {
+  const out = /* @__PURE__ */ new Map();
+  const dbPath = join2(dirname2(resolve(brainRoot)), "conversation_summaries.db");
+  if (!existsSync2(dbPath)) return out;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2000");
+    for (const row of queryMetaRows(db)) {
+      const meta = rowToMeta(row);
+      if (meta.conversationId) out.set(meta.conversationId, meta);
+    }
+  } catch {
+  } finally {
+    try {
+      db?.close();
+    } catch {
+    }
+  }
+  return out;
+}
+function loadAgyMetadataForFile(file) {
+  const id = agySessionIdFromPath(file);
+  if (!id) return null;
+  const brainRoot = dirname2(dirname2(dirname2(dirname2(resolve(file)))));
+  const dbPath = join2(dirname2(brainRoot), "conversation_summaries.db");
+  if (!existsSync2(dbPath)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2000");
+    const rows = queryMetaRows(db, id);
+    return rows.length > 0 ? rowToMeta(rows[0]) : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+    }
+  }
+}
+function discoverAgySessionFiles(options) {
+  const roots = resolveAntigravityDirs(options);
+  if (roots.length === 0) return [];
+  const includeSubagents = options?.includeSubagents ?? false;
+  const results = [];
+  for (const brainRoot of roots) {
+    if (!existsSync2(brainRoot)) continue;
+    const candidates = [];
+    try {
+      for (const entry of readdirSync(brainRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const transcriptPath = join2(
+          brainRoot,
+          entry.name,
+          ".system_generated",
+          "logs",
+          "transcript.jsonl"
+        );
+        if (existsSync2(transcriptPath)) {
+          candidates.push({ id: entry.name, file: transcriptPath });
+        }
+      }
+    } catch {
+      continue;
+    }
+    if (candidates.length === 0) continue;
+    const metaMap = loadAgyMetadataMap(brainRoot);
+    for (const { id, file } of candidates) {
+      const meta = metaMap.get(id) ?? null;
+      const isSubagent = meta ? meta.nestingDepth > 0 || meta.parentConversationId !== "" : false;
+      if (isSubagent && !includeSubagents) continue;
+      results.push({
+        file,
+        archived: false,
+        source: "agy",
+        agyMeta: meta,
+        hasAgyMeta: true
+      });
+    }
+  }
+  return results;
+}
+function unwrapAgyArg(val) {
+  if (typeof val !== "string") return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return val;
+  }
+}
+function stripMetadataTags(text) {
+  return text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "").replace(/<SKILL>[\s\S]*?<\/SKILL>/gi, "").replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "");
+}
+function extractAgyUserRequest(content) {
+  if (typeof content !== "string") return "";
+  const matches = [];
+  const re = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/gi;
+  let m;
+  while ((m = re.exec(content)) !== null) {
+    const cleaned = stripMetadataTags(m[1]).trim();
+    if (cleaned) matches.push(cleaned);
+  }
+  if (matches.length > 0) return matches.join("\n");
+  return stripMetadataTags(content).replace(/<\/?USER_REQUEST>/gi, "").trim();
+}
+function extractAgySystemPrompt(content) {
+  if (typeof content !== "string") return "";
+  const match = /<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/i.exec(content);
+  const body = (match ? match[1] : content).trim();
+  const contentIdx = body.indexOf("content=");
+  if (body.startsWith("[Message]") && contentIdx !== -1) {
+    return body.slice(contentIdx + "content=".length).trim();
+  }
+  return body;
+}
+function uriToPath(uri) {
+  const trimmed = uri.trim();
+  if (!trimmed) return "";
+  let p = "";
+  if (trimmed.startsWith("file://")) {
+    try {
+      p = fileURLToPath(trimmed);
+    } catch {
+      const stripped = trimmed.slice("file://".length);
+      p = stripped.startsWith("/") ? stripped : "";
+    }
+  } else if (trimmed.startsWith("/")) {
+    p = trimmed;
+  }
+  if (p.length > 1) p = p.replace(/\/+$/, "");
+  return p;
+}
+function longestCommonDir(paths) {
+  const dirs = paths.filter((p) => typeof p === "string" && p.startsWith("/")).map((p) => {
+    const d = dirname2(p);
+    return d.length > 1 ? d.replace(/\/+$/, "") : d;
+  });
+  if (dirs.length === 0) return "";
+  const splitDirs = dirs.map((d) => d.split("/").filter(Boolean));
+  let prefix = splitDirs[0];
+  for (let i = 1; i < splitDirs.length; i++) {
+    const segs = splitDirs[i];
+    let j = 0;
+    while (j < prefix.length && j < segs.length && prefix[j] === segs[j]) {
+      j++;
+    }
+    prefix = prefix.slice(0, j);
+    if (prefix.length === 0) return "";
+  }
+  return prefix.length > 0 ? "/" + prefix.join("/") : "";
+}
+function resolveAgyCwd(meta, filesRead, filesModified) {
+  if (meta?.workspaceUris?.length) {
+    for (const uri of meta.workspaceUris) {
+      const p = uriToPath(uri);
+      if (p) return p;
+    }
+  }
+  return longestCommonDir([...filesRead, ...filesModified]);
+}
+function unwrapArgsObject(rawArgs) {
+  const unwrapped = unwrapAgyArg(rawArgs);
+  if (!unwrapped || typeof unwrapped !== "object" || Array.isArray(unwrapped)) return null;
+  return unwrapped;
+}
+function readToolStringArg(args, keys) {
+  if (!args) return null;
+  for (const key of keys) {
+    if (!(key in args)) continue;
+    const unwrapped = unwrapAgyArg(args[key]);
+    if (typeof unwrapped === "string" && unwrapped.trim()) {
+      return unwrapped.trim();
+    }
+  }
+  return null;
+}
+function parseAgyLines(raw) {
+  const entries = [];
+  for (const line of raw.split("\n")) {
+    const cleaned = cleanLine(line);
+    if (!cleaned) continue;
+    try {
+      const obj = JSON.parse(cleaned);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        entries.push(obj);
+      }
+    } catch {
+    }
+  }
+  return entries;
+}
+function parseAgySession(file, options) {
+  let raw;
+  try {
+    raw = readFileSync2(file, "utf8");
+  } catch {
+    return null;
+  }
+  const entries = parseAgyLines(raw);
+  if (entries.length === 0 || !isAgyTranscriptContent(entries)) return null;
+  const meta = options?.hasAgyMeta ? options.agyMeta ?? null : options?.agyMeta !== void 0 ? options.agyMeta : loadAgyMetadataForFile(file);
+  const id = agySessionIdFromPath(file) ?? (meta?.conversationId || basename(dirname2(file)) || basename(file));
+  const models = /* @__PURE__ */ new Set();
+  const toolCallMap = /* @__PURE__ */ new Map();
+  const filesRead = /* @__PURE__ */ new Set();
+  const filesModified = /* @__PURE__ */ new Set();
+  const userMessages = [];
+  const compactionSummaries = [];
+  let assistantText = "";
+  let firstTimestamp = "";
+  let lastTimestamp = "";
+  let totalTokens = 0;
+  let userMsgCount = 0;
+  let assistantMsgCount = 0;
+  let firstSystemKickoff = "";
+  for (const entry of entries) {
+    if (typeof entry.created_at === "string" && entry.created_at) {
+      if (!firstTimestamp) firstTimestamp = entry.created_at;
+      lastTimestamp = entry.created_at;
+    }
+    switch (entry.type) {
+      case "USER_INPUT": {
+        userMsgCount++;
+        const text = extractAgyUserRequest(entry.content ?? "");
+        if (text) userMessages.push(text);
+        break;
+      }
+      case "SYSTEM_MESSAGE": {
+        if (!firstSystemKickoff && typeof entry.content === "string") {
+          const prompt = extractAgySystemPrompt(entry.content);
+          if (prompt) firstSystemKickoff = prompt;
+        }
+        break;
+      }
+      case "PLANNER_RESPONSE": {
+        assistantMsgCount++;
+        if (typeof entry.model === "string" && entry.model.trim()) {
+          models.add(entry.model.trim());
+        }
+        const inTok = typeof entry.input_tokens === "number" ? entry.input_tokens : 0;
+        const outTok = typeof entry.output_tokens === "number" ? entry.output_tokens : 0;
+        totalTokens += inTok + outTok;
+        if (typeof entry.content === "string" && entry.content.length > 0 && assistantText.length < MAX_ASSISTANT_TEXT) {
+          assistantText += entry.content + "\n";
+        }
+        if (Array.isArray(entry.tool_calls)) {
+          for (const tc of entry.tool_calls) {
+            if (!tc || typeof tc !== "object") continue;
+            const toolName = typeof tc.name === "string" ? tc.name : "";
+            if (!toolName) continue;
+            toolCallMap.set(toolName, (toolCallMap.get(toolName) ?? 0) + 1);
+            const args = unwrapArgsObject(tc.args);
+            if (toolName === "read_file") {
+              const path = readToolStringArg(args, ["Path"]);
+              if (path) filesRead.add(path);
+            } else if (toolName === "edit_file" || toolName === "write_file") {
+              const path = readToolStringArg(args, ["Path", "TargetFile"]);
+              if (path) filesModified.add(path);
+            }
+          }
+        }
+        break;
+      }
+      case "CHECKPOINT": {
+        if (typeof entry.content === "string" && entry.content.trim()) {
+          compactionSummaries.push(entry.content);
+        }
+        break;
+      }
+    }
+  }
+  if (userMsgCount === 0 && options?.includeSubagents && firstSystemKickoff) {
+    userMsgCount = 1;
+    userMessages.push(firstSystemKickoff);
+  }
+  if (!firstTimestamp) {
+    try {
+      firstTimestamp = statSync(file).mtime.toISOString();
+    } catch {
+      firstTimestamp = "";
+    }
+  }
+  if (!lastTimestamp) lastTimestamp = firstTimestamp;
+  const filesReadList = Array.from(filesRead).slice(0, 100);
+  const filesModifiedList = Array.from(filesModified).slice(0, 100);
+  const cwd = resolveAgyCwd(meta, filesReadList, filesModifiedList);
+  const projectSlug = cwd ? cwdToProjectSlug(cwd) : "unknown";
+  const name = meta?.title?.trim() ? meta.title.trim() : void 0;
+  const toolCalls = Array.from(toolCallMap.entries()).map(([tName, count]) => ({ name: tName, count })).sort((a, b) => b.count - a.count);
+  return {
+    file,
+    id,
+    source: "agy",
+    startedAt: firstTimestamp,
+    endedAt: lastTimestamp,
+    cwd,
+    name,
+    archived: false,
+    projectSlug,
+    models: Array.from(models),
+    userMessageCount: userMsgCount,
+    assistantMessageCount: assistantMsgCount,
+    toolCalls,
+    filesRead: filesReadList,
+    filesModified: filesModifiedList,
+    firstUserMessage: userMessages[0] ?? "",
+    userMessages,
+    assistantText: assistantText.slice(0, MAX_ASSISTANT_TEXT),
+    compactionSummaries,
+    branchSummaries: [],
+    totalCost: 0,
+    totalTokens
+  };
+}
+var PRIORITY_ARG_KEYS = [
+  "Path",
+  "TargetFile",
+  "CommandLine",
+  "query",
+  "Action",
+  "Prompt",
+  "Recipient",
+  "Message"
+];
+function summarizeAgyArgs(rawArgs) {
+  const args = unwrapArgsObject(rawArgs);
+  if (!args) return "";
+  const entries = Object.entries(args).sort(([a], [b]) => {
+    const ai = PRIORITY_ARG_KEYS.indexOf(a);
+    const bi = PRIORITY_ARG_KEYS.indexOf(b);
+    if (ai !== -1 && bi !== -1) return ai - bi;
+    if (ai !== -1) return -1;
+    if (bi !== -1) return 1;
+    return 0;
+  });
+  const parts = [];
+  for (const [key, rawVal] of entries) {
+    const val = unwrapAgyArg(rawVal);
+    if (typeof val === "string") {
+      parts.push(`${key}="${val.length > 60 ? val.slice(0, 60) + "\u2026" : val}"`);
+    } else {
+      parts.push(`${key}=${JSON.stringify(val)?.slice(0, 40)}`);
+    }
+  }
+  return parts.join(", ");
+}
+function readAgyConversation(file, options) {
+  const offset = options?.offset ?? 0;
+  const limit = options?.limit ?? 50;
+  const includeTools = options?.includeTools ?? false;
+  let raw;
+  try {
+    raw = readFileSync2(file, "utf8");
+  } catch (err) {
+    return `Error reading session: ${err.message}`;
+  }
+  const entries = parseAgyLines(raw);
+  const meta = loadAgyMetadataForFile(file);
+  const id = agySessionIdFromPath(file) ?? (meta?.conversationId || basename(file));
+  let firstTimestamp = "";
+  const seenFiles = [];
+  for (const entry of entries) {
+    if (!firstTimestamp && typeof entry.created_at === "string" && entry.created_at) {
+      firstTimestamp = entry.created_at;
+    }
+    if (entry.type === "PLANNER_RESPONSE" && Array.isArray(entry.tool_calls)) {
+      for (const tc of entry.tool_calls) {
+        if (!tc || typeof tc !== "object") continue;
+        if (tc.name === "read_file" || tc.name === "edit_file" || tc.name === "write_file") {
+          const p = readToolStringArg(unwrapArgsObject(tc.args), ["Path", "TargetFile"]);
+          if (p) seenFiles.push(p);
+        }
+      }
+    }
+  }
+  const cwd = resolveAgyCwd(meta, seenFiles, []);
+  const name = meta?.title?.trim() ? meta.title.trim() : "";
+  const conversationEntries = entries.filter((e) => {
+    if (e.type === "USER_INPUT" || e.type === "PLANNER_RESPONSE" || e.type === "CHECKPOINT") {
+      return true;
+    }
+    if (includeTools && (e.type === "GENERIC" || e.type === "SYSTEM_MESSAGE")) {
+      return true;
+    }
+    return false;
+  });
+  const total = conversationEntries.length;
+  const page = conversationEntries.slice(offset, offset + limit);
+  const output = [];
+  output.push(
+    [
+      `Session: ${id}${name ? ` (${name})` : ""}`,
+      `Source: agy`,
+      `Started: ${firstTimestamp}`,
+      `CWD: ${cwd}`,
+      `Total entries: ${total} (showing ${total === 0 ? 0 : offset + 1}-${Math.min(offset + limit, total)})`,
+      "---"
+    ].join("\n")
+  );
+  for (const entry of page) {
+    const ts = entry.created_at ? new Date(entry.created_at).toLocaleString() : "";
+    switch (entry.type) {
+      case "USER_INPUT": {
+        const text = extractAgyUserRequest(entry.content ?? "");
+        output.push(`
+**User** (${ts}):
+${text}`);
+        break;
+      }
+      case "PLANNER_RESPONSE": {
+        const text = typeof entry.content === "string" ? entry.content : "";
+        const model = entry.model ? ` [${entry.model}]` : "";
+        output.push(`
+**Assistant**${model} (${ts}):${text ? `
+${text}` : ""}`);
+        if (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+          const callList = entry.tool_calls.filter((c) => c && typeof c.name === "string" && c.name).map((c) => `  \u2192 ${c.name}(${summarizeAgyArgs(c.args)})`).join("\n");
+          if (callList) output.push(callList);
+        }
+        break;
+      }
+      case "CHECKPOINT": {
+        const summary = typeof entry.content === "string" && entry.content ? entry.content.slice(0, 1e3) : "(no summary)";
+        output.push(`
+--- [Compaction Summary] (${ts}) ---
+${summary}`);
+        break;
+      }
+      case "GENERIC": {
+        if (!includeTools) break;
+        const text = typeof entry.content === "string" ? entry.content : "";
+        const truncated = text.length > 500 ? text.slice(0, 500) + "\u2026" : text;
+        output.push(`
+  **Tool Output** (${ts}):
+  ${truncated}`);
+        break;
+      }
+      case "SYSTEM_MESSAGE": {
+        if (!includeTools) break;
+        const text = typeof entry.content === "string" ? entry.content : "";
+        const truncated = text.length > 1e3 ? text.slice(0, 1e3) + "\u2026" : text;
+        output.push(`
+**System** (${ts}):
+${truncated}`);
+        break;
+      }
+    }
+  }
+  if (offset + limit < total) {
+    output.push(
+      `
+--- ${total - offset - limit} more entries. Use offset=${offset + limit} to continue. ---`
+    );
+  }
+  return output.join("\n");
+}
+
+// src/parser.ts
+function getDefaultSessionDir() {
+  return process.env.PI_SESSION_DIR || join3(process.env.HOME || "~", ".pi", "agent", "sessions");
+}
+function getDefaultArchiveDir() {
+  return process.env.PI_SESSION_ARCHIVE_DIR || join3(process.env.HOME || "~", ".pi", "agent", "sessions-archive");
+}
+function discoverSessionFiles(extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, sourceOptions) {
+  const sDirs = [sessionDir ?? getDefaultSessionDir(), ...extraSessionDirs];
+  const aDirs = [archiveDir ?? getDefaultArchiveDir(), ...extraArchiveDirs];
+  const results = [];
+  for (const dir of sDirs) {
+    if (!existsSync3(dir)) continue;
+    for (const entry of walkJsonl(dir)) {
+      results.push({ file: entry, archived: false, source: "pi" });
+    }
+  }
+  for (const dir of aDirs) {
+    if (!existsSync3(dir)) continue;
+    for (const entry of walkJsonl(dir)) {
+      results.push({ file: entry, archived: true, source: "pi" });
+    }
+  }
+  for (const agyFile of discoverAgySessionFiles({
+    ...sourceOptions,
+    sessionDir
+  })) {
+    results.push(agyFile);
+  }
+  return results;
+}
+function walkJsonl(dir) {
+  const files = [];
+  try {
+    for (const entry of readdirSync2(dir, { withFileTypes: true })) {
+      const full = join3(dir, entry.name);
+      if (entry.isDirectory()) {
+        files.push(...walkJsonl(full));
+      } else if (entry.name.endsWith(".jsonl") && entry.name !== "pins.json" && entry.name !== "active-sessions.json") {
+        files.push(full);
+      }
+    }
+  } catch {
+  }
+  return files;
+}
+function readSessionId(file) {
+  if (isAgyTranscriptPath(file)) {
+    return agySessionIdFromPath(file);
+  }
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(1024);
+      const bytesRead = readSync(fd, buf, 0, 1024, 0);
+      const firstLine = buf.toString("utf8", 0, bytesRead).split("\n")[0];
+      if (!firstLine) return null;
+      const obj = JSON.parse(firstLine.replace(/^\uFEFF/, "").trim());
+      return obj.type === "session" ? obj.id : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+var MAX_ASSISTANT_TEXT2 = 5e4;
+function cleanLine2(line) {
+  return line.replace(/^\uFEFF/, "").trim();
+}
+function parseSession(file, archived, options) {
+  if (isAgyTranscriptPath(file)) {
+    return parseAgySession(file, options);
+  }
+  let raw;
+  try {
+    raw = readFileSync3(file, "utf8");
+  } catch {
+    return null;
+  }
+  const lines = raw.trim().split("\n");
+  if (lines.length === 0) return null;
+  let header = null;
+  const entries = [];
+  for (const line of lines) {
+    const cleaned = cleanLine2(line);
+    if (!cleaned) continue;
+    try {
+      const obj = JSON.parse(cleaned);
+      if (obj.type === "session") {
+        header = obj;
+      } else {
+        entries.push(obj);
+      }
+    } catch {
+    }
+  }
+  if (!header) {
+    if (isAgyTranscriptContent(entries)) {
+      return parseAgySession(file, options);
+    }
+    return null;
+  }
+  const parentDir = basename2(dirname3(file));
+  const projectSlug = parentDir.startsWith("--") ? parentDir : "unknown";
+  const models = /* @__PURE__ */ new Set();
+  const toolCallMap = /* @__PURE__ */ new Map();
+  const filesRead = /* @__PURE__ */ new Set();
+  const filesModified = /* @__PURE__ */ new Set();
+  const userMessages = [];
+  const compactionSummaries = [];
+  const branchSummaries = [];
+  let assistantText = "";
+  let name;
+  let lastTimestamp = header.timestamp;
+  let totalCost = 0;
+  let totalTokens = 0;
+  let userMsgCount = 0;
+  let assistantMsgCount = 0;
+  for (const entry of entries) {
+    if (entry.timestamp) lastTimestamp = entry.timestamp;
+    switch (entry.type) {
+      case "message": {
+        const msg = entry.message;
+        if (!msg) break;
+        if (msg.role === "user") {
+          userMsgCount++;
+          const text = extractTextContent(msg.content);
+          if (text) userMessages.push(text);
+        }
+        if (msg.role === "assistant") {
+          assistantMsgCount++;
+          if (msg.provider && msg.model) {
+            models.add(`${msg.provider}/${msg.model}`);
+          }
+          if (msg.usage) {
+            totalCost += msg.usage.cost?.total ?? 0;
+            totalTokens += msg.usage.totalTokens ?? 0;
+          }
+          if (Array.isArray(msg.content)) {
+            for (const block of msg.content) {
+              if (block.type === "text" && assistantText.length < MAX_ASSISTANT_TEXT2) {
+                assistantText += block.text + "\n";
+              }
+              if (block.type === "toolCall") {
+                const name2 = block.name;
+                toolCallMap.set(name2, (toolCallMap.get(name2) ?? 0) + 1);
+              }
+            }
+          }
+        }
+        if (msg.role === "toolResult") {
+          const tn = msg.toolName;
+          if (tn === "read" || tn === "lsp_hover" || tn === "lsp_definition") {
+            const path = extractPathFromToolResult(entry, msg);
+            if (path) filesRead.add(path);
+          }
+          if (tn === "write" || tn === "edit") {
+            const path = extractPathFromToolResult(entry, msg);
+            if (path) filesModified.add(path);
+          }
+        }
+        break;
+      }
+      case "model_change":
+        if (entry.provider && entry.modelId) {
+          models.add(`${entry.provider}/${entry.modelId}`);
+        }
+        break;
+      case "compaction":
+        if (entry.summary) compactionSummaries.push(entry.summary);
+        break;
+      case "branch_summary":
+        if (entry.summary) branchSummaries.push(entry.summary);
+        break;
+      case "session_info":
+        if (entry.name) name = entry.name;
+        break;
+    }
+  }
+  const toolCalls = Array.from(toolCallMap.entries()).map(([name2, count]) => ({ name: name2, count })).sort((a, b) => b.count - a.count);
+  return {
+    file,
+    id: header.id,
+    source: "pi",
+    startedAt: header.timestamp,
+    endedAt: lastTimestamp,
+    cwd: header.cwd,
+    name,
+    archived,
+    projectSlug,
+    models: Array.from(models),
+    userMessageCount: userMsgCount,
+    assistantMessageCount: assistantMsgCount,
+    toolCalls,
+    filesRead: Array.from(filesRead).slice(0, 100),
+    filesModified: Array.from(filesModified).slice(0, 100),
+    firstUserMessage: userMessages[0] ?? "",
+    userMessages,
+    assistantText: assistantText.slice(0, MAX_ASSISTANT_TEXT2),
+    compactionSummaries,
+    branchSummaries,
+    totalCost,
+    totalTokens
+  };
+}
+function extractTextContent(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  }
+  return "";
+}
+function extractPathFromToolResult(_entry, msg) {
+  if (msg.details?.path) return msg.details.path;
+  if (msg.details?.diff) {
+    const match = msg.details.diff?.match?.(/^  \d+ (.*)/m);
+    if (match) return match[1];
+  }
+  if (msg.toolName === "read" && msg.content?.[0]?.text) {
+  }
+  return null;
+}
+
 // src/fts5-probe.ts
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var cached = null;
 function assertFts5Available() {
   if (cached === true) return;
   if (cached === false) throw new Error(fts5ErrorMessage());
-  const db = new DatabaseSync(":memory:");
+  const db = new DatabaseSync2(":memory:");
   try {
     db.exec("CREATE VIRTUAL TABLE _fts5_probe USING fts5(x)");
     cached = true;
@@ -796,19 +1427,25 @@ var FtsSessionIndex = class {
   extraArchiveDirs;
   sessionDir;
   archiveDir;
-  constructor(indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir) {
+  sourceOptions;
+  constructor(indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, sourceOptions = {}) {
     this.indexDir = indexDir;
     this.extraSessionDirs = extraSessionDirs;
     this.extraArchiveDirs = extraArchiveDirs;
     this.sessionDir = sessionDir;
     this.archiveDir = archiveDir;
+    this.sourceOptions = sourceOptions;
     mkdirSync2(indexDir, { recursive: true });
-    this.dbPath = join3(indexDir, "sessions-fts.db");
+    this.dbPath = join4(indexDir, "sessions-fts.db");
   }
   async load() {
     assertFts5Available();
-    this.db = new DatabaseSync2(this.dbPath);
+    this.db = new DatabaseSync3(this.dbPath);
     this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+    } catch {
+    }
     let hasSizeBytes = false;
     try {
       this.db.prepare("SELECT sizeBytes FROM sessions LIMIT 0").all();
@@ -886,7 +1523,13 @@ var FtsSessionIndex = class {
     const stats = { headerReads: 0, ftsRowsRead: 0, ftsScans: 0 };
     this.stats = stats;
     this.reconcileMeta(stats);
-    const discovered = discoverSessionFiles(this.extraSessionDirs, this.extraArchiveDirs, this.sessionDir, this.archiveDir);
+    const discovered = discoverSessionFiles(
+      this.extraSessionDirs,
+      this.extraArchiveDirs,
+      this.sessionDir,
+      this.archiveDir,
+      this.sourceOptions
+    );
     let added = 0, updated = 0, removed = 0, moved = 0;
     const pause = createYielder();
     const current = this.meta.readAll();
@@ -894,7 +1537,7 @@ var FtsSessionIndex = class {
     for (const m of current.values()) currentByFile.set(m.file, m);
     const idToFile = /* @__PURE__ */ new Map();
     const seenFiles = /* @__PURE__ */ new Set();
-    for (const { file, archived } of discovered) {
+    for (const { file, archived, agyMeta, hasAgyMeta } of discovered) {
       if (pause.due()) await pause.yield();
       let mtimeMs;
       let sizeBytes;
@@ -910,7 +1553,7 @@ var FtsSessionIndex = class {
       if (!id) continue;
       const existing = idToFile.get(id);
       if (!existing || mtimeMs > existing.mtimeMs) {
-        idToFile.set(id, { file, archived, mtimeMs, sizeBytes });
+        idToFile.set(id, { file, archived, mtimeMs, sizeBytes, agyMeta, hasAgyMeta });
       }
     }
     for (const file of this.headerCache.keys()) {
@@ -967,7 +1610,11 @@ var FtsSessionIndex = class {
         await pause.yield();
         this.db.exec("BEGIN");
       }
-      const session = parseSession(item.file, item.archived);
+      const session = parseSession(item.file, item.archived, {
+        agyMeta: item.agyMeta,
+        hasAgyMeta: item.hasAgyMeta,
+        includeSubagents: this.sourceOptions.includeSubagents
+      });
       if (!session) {
         done++;
         continue;
@@ -1053,7 +1700,7 @@ var FtsSessionIndex = class {
     this.headerCache.clear();
     await this.sync(onProgress, onError);
   }
-  async search(query, limit = 10, _signal, project) {
+  async search(query, limit = 10, _signal, project, source) {
     const fts = toFtsQuery(query);
     if (!fts) return [];
     const clauses = ["sessions MATCH ?"];
@@ -1063,6 +1710,8 @@ var FtsSessionIndex = class {
       const p = `%${project.toLowerCase()}%`;
       args.push(p, p);
     }
+    const srcClause = sourceFilterClause(source);
+    if (srcClause) clauses.push(srcClause);
     const sql = `SELECT json, summary, bm25(sessions) AS score FROM sessions WHERE ${clauses.join(" AND ")} ORDER BY score LIMIT ?`;
     const rows = this.db.prepare(sql).all(...args, limit);
     return rows.map((r) => {
@@ -1092,6 +1741,8 @@ var FtsSessionIndex = class {
       clauses.push("archived = ?");
       args.push(filters.archived ? 1 : 0);
     }
+    const srcClause = sourceFilterClause(filters?.source);
+    if (srcClause) clauses.push(srcClause);
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = filters?.limit ?? 1e3;
     const sql = `SELECT json FROM sessions ${where} ORDER BY startedAt DESC LIMIT ?`;
@@ -1117,6 +1768,15 @@ var FtsSessionIndex = class {
     this.db.close();
   }
 };
+function sourceFilterClause(source) {
+  if (source === "pi") {
+    return "(json_extract(json, '$.source') IS NULL OR json_extract(json, '$.source') = 'pi')";
+  }
+  if (source === "agy") {
+    return "json_extract(json, '$.source') = 'agy'";
+  }
+  return null;
+}
 function dropDuplicateRows(db) {
   db.exec(`
     DELETE FROM sessions WHERE rowid IN (
@@ -1143,15 +1803,19 @@ function toFtsQuery(q) {
 }
 
 // src/session-index.ts
-import { readFileSync as readFileSync3, writeFileSync as writeFileSync2, existsSync as existsSync3, mkdirSync as mkdirSync3, renameSync, statSync as statSync3 } from "node:fs";
-import { join as join4 } from "node:path";
-import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
+import { readFileSync as readFileSync4, writeFileSync as writeFileSync2, existsSync as existsSync4, mkdirSync as mkdirSync3, renameSync, statSync as statSync3 } from "node:fs";
+import { join as join5 } from "node:path";
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
 var FtsSide = class {
   db;
   constructor(indexDir) {
     assertFts5Available();
-    this.db = new DatabaseSync3(join4(indexDir, "hybrid-fts.db"));
+    this.db = new DatabaseSync4(join5(indexDir, "hybrid-fts.db"));
     this.db.exec("PRAGMA busy_timeout = 5000;");
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+    } catch {
+    }
     this.db.exec(
       "CREATE VIRTUAL TABLE IF NOT EXISTS s USING fts5(id UNINDEXED, name, content, tokenize='porter unicode61')"
     );
@@ -1218,7 +1882,7 @@ function stripHeavyFields(session) {
   };
 }
 var SessionIndex = class {
-  constructor(embedder, indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, fusion = "rrf") {
+  constructor(embedder, indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, fusion = "rrf", sourceOptions = {}) {
     this.embedder = embedder;
     this.indexDir = indexDir;
     this.extraSessionDirs = extraSessionDirs;
@@ -1226,8 +1890,9 @@ var SessionIndex = class {
     this.sessionDir = sessionDir;
     this.archiveDir = archiveDir;
     this.fusion = fusion;
+    this.sourceOptions = sourceOptions;
     mkdirSync3(indexDir, { recursive: true });
-    this.indexPath = join4(indexDir, "session-index.json");
+    this.indexPath = join5(indexDir, "session-index.json");
     this.fts = new FtsSide(indexDir);
   }
   embedder;
@@ -1237,14 +1902,15 @@ var SessionIndex = class {
   sessionDir;
   archiveDir;
   fusion;
+  sourceOptions;
   data = { version: INDEX_VERSION, sessions: {} };
   indexPath;
   fts;
   /** Load existing index from disk. */
   async load() {
-    if (!existsSync3(this.indexPath)) return;
+    if (!existsSync4(this.indexPath)) return;
     try {
-      const raw = readFileSync3(this.indexPath, "utf8");
+      const raw = readFileSync4(this.indexPath, "utf8");
       const parsed = JSON.parse(raw);
       if (parsed.version === INDEX_VERSION) {
         this.data = parsed;
@@ -1307,7 +1973,8 @@ var SessionIndex = class {
         this.extraSessionDirs,
         this.extraArchiveDirs,
         this.sessionDir,
-        this.archiveDir
+        this.archiveDir,
+        this.sourceOptions
       );
       let added = 0;
       let updated = 0;
@@ -1321,7 +1988,7 @@ var SessionIndex = class {
       for (const [id, entry] of Object.entries(this.data.sessions)) {
         indexedFileToId.set(entry.session.file, id);
       }
-      for (const { file, archived } of discovered) {
+      for (const { file, archived, agyMeta, hasAgyMeta } of discovered) {
         if (pause.due()) await pause.yield();
         let mtimeMs;
         let sizeBytes;
@@ -1340,7 +2007,7 @@ var SessionIndex = class {
         fileToId.set(file, sessionId);
         const existing = idToFile.get(sessionId);
         if (!existing || mtimeMs > existing.mtimeMs) {
-          idToFile.set(sessionId, { file, archived, mtimeMs, sizeBytes });
+          idToFile.set(sessionId, { file, archived, mtimeMs, sizeBytes, agyMeta, hasAgyMeta });
         }
       }
       const discoveredIds = new Set(idToFile.keys());
@@ -1382,7 +2049,11 @@ var SessionIndex = class {
         const parsed = [];
         for (const item of batch) {
           if (pause.due()) await pause.yield();
-          const session = parseSession(item.file, item.archived);
+          const session = parseSession(item.file, item.archived, {
+            agyMeta: item.agyMeta,
+            hasAgyMeta: item.hasAgyMeta,
+            includeSubagents: this.sourceOptions.includeSubagents
+          });
           if (session && session.userMessageCount > 0) {
             parsed.push({ item, session });
           }
@@ -1443,18 +2114,20 @@ var SessionIndex = class {
    * Optional `project` filter matches the same way as `list()`: case-insensitive
    * substring match against projectSlug or cwd.
    */
-  async search(query, limit = 10, signal, project) {
+  async search(query, limit = 10, signal, project, source) {
     let entries = Object.values(this.data.sessions);
     if (entries.length === 0) return [];
-    let allowedIds;
     if (project) {
       const slug = project.toLowerCase();
       entries = entries.filter(
         (e) => e.session.projectSlug.toLowerCase().includes(slug) || e.session.cwd.toLowerCase().includes(slug)
       );
-      if (entries.length === 0) return [];
-      allowedIds = new Set(entries.map((e) => e.session.id));
     }
+    if (source) {
+      entries = entries.filter((e) => (e.session.source ?? "pi") === source);
+    }
+    if (entries.length === 0) return [];
+    const allowedIds = project || source ? new Set(entries.map((e) => e.session.id)) : void 0;
     const queryEmbedding = await this.embedder.embed(query);
     if (signal?.aborted) return [];
     const cosineScored = entries.map((entry) => ({
@@ -1512,6 +2185,9 @@ var SessionIndex = class {
     }
     if (filters?.archived !== void 0) {
       sessions = sessions.filter((s) => s.archived === filters.archived);
+    }
+    if (filters?.source) {
+      sessions = sessions.filter((s) => (s.source ?? "pi") === filters.source);
     }
     sessions.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
     if (filters?.limit) {
@@ -1591,6 +2267,11 @@ function createIndexService(options) {
   };
   return {
     async load() {
+      const sourceOptions = {
+        antigravityDirs: options.antigravityDirs,
+        antigravityEnabled: options.antigravityEnabled,
+        includeSubagents: options.includeSubagents
+      };
       index ??= options.embedder ? new SessionIndex(
         createEmbedder(options.embedder),
         options.indexDir,
@@ -1598,13 +2279,15 @@ function createIndexService(options) {
         options.extraArchiveDirs,
         options.sessionDir,
         options.archiveDir,
-        options.fusion
+        options.fusion,
+        sourceOptions
       ) : new FtsSessionIndex(
         options.indexDir,
         options.extraSessionDirs,
         options.extraArchiveDirs,
         options.sessionDir,
-        options.archiveDir
+        options.archiveDir,
+        sourceOptions
       );
       await index.load();
       return index.size();
@@ -1622,8 +2305,8 @@ function createIndexService(options) {
     },
     // Results drop the raw message text: the tools never show it, and it is
     // the bulk of what would otherwise be cloned across the thread boundary.
-    async search(query, limit, project) {
-      const results = await open().search(query, limit, void 0, project);
+    async search(query, limit, project, source) {
+      const results = await open().search(query, limit, void 0, project, source);
       return results.map((r) => ({ ...r, session: stripHeavyFields(r.session) }));
     },
     async list(filters) {
@@ -1676,17 +2359,17 @@ function spawnIndexWorker(workerFile, options, onCrash) {
     const detail = stderrTail.trim().split("\n").filter(Boolean).pop();
     die(new Error(`index worker exited with code ${code}${detail ? `: ${detail}` : ""}`));
   });
-  const call = (op, args = [], callbacks) => new Promise((resolve2, reject) => {
+  const call = (op, args = [], callbacks) => new Promise((resolve3, reject) => {
     if (dead) return reject(dead);
     const id = nextId++;
-    pending.set(id, { resolve: resolve2, reject, callbacks });
+    pending.set(id, { resolve: resolve3, reject, callbacks });
     worker.postMessage({ id, op, args });
   });
   return {
     load: () => call("load"),
     sync: (callbacks) => call("sync", [], callbacks),
     rebuild: (callbacks) => call("rebuild", [], callbacks),
-    search: (query, limit, project) => call("search", [query, limit, project]),
+    search: (query, limit, project, source) => call("search", [query, limit, project, source]),
     list: (filters) => call("list", [filters]),
     get: (fileOrId) => call("get", [fileOrId]),
     size: () => call("size"),
@@ -1697,15 +2380,80 @@ function spawnIndexWorker(workerFile, options, onCrash) {
   };
 }
 
+// src/refresher.ts
+var Refresher = class {
+  constructor(sync, now = Date.now) {
+    this.sync = sync;
+    this.now = now;
+  }
+  sync;
+  now;
+  inflight = null;
+  /** Start time of the last successful sync; null before the first one. */
+  lastSuccessAt = null;
+  /** Run a sync, or join the one in flight. */
+  run(callbacks) {
+    if (this.inflight) return this.inflight;
+    const startedAt = this.now();
+    const run = this.sync(callbacks).then((result) => {
+      this.lastSuccessAt = startedAt;
+      return result;
+    });
+    this.inflight = run;
+    run.then(
+      () => this.clear(run),
+      () => this.clear(run)
+    );
+    return run;
+  }
+  isStale(maxAgeMs) {
+    return this.lastSuccessAt === null || this.now() - this.lastSuccessAt >= maxAgeMs;
+  }
+  /**
+   * Refresh when the last successful sync is at least `maxAgeMs` old. Waits
+   * at most `waitCapMs`; on "timeout" the sync keeps running in the
+   * background and the caller answers from the index as it is.
+   */
+  async refreshIfStale(maxAgeMs, waitCapMs) {
+    if (!this.isStale(maxAgeMs)) return "fresh";
+    let timer;
+    const cap = new Promise((resolve3) => {
+      timer = setTimeout(() => resolve3("timeout"), waitCapMs);
+    });
+    try {
+      return await Promise.race([
+        this.run().then(
+          () => "refreshed",
+          () => "failed"
+        ),
+        cap
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  clear(run) {
+    if (this.inflight === run) this.inflight = null;
+  }
+};
+
+// src/tools.ts
+import { realpathSync } from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import { join as join6, resolve as resolve2, sep } from "node:path";
+
 // src/reader.ts
-import { readFileSync as readFileSync4 } from "node:fs";
+import { readFileSync as readFileSync5 } from "node:fs";
 function readSessionConversation(file, options) {
+  if (isAgyTranscriptPath(file)) {
+    return readAgyConversation(file, options);
+  }
   const offset = options?.offset ?? 0;
   const limit = options?.limit ?? 50;
   const includeTools = options?.includeTools ?? false;
   let raw;
   try {
-    raw = readFileSync4(file, "utf8");
+    raw = readFileSync5(file, "utf8");
   } catch (err) {
     return `Error reading session: ${err.message}`;
   }
@@ -1724,6 +2472,9 @@ function readSessionConversation(file, options) {
       }
     } catch {
     }
+  }
+  if (!header && isAgyTranscriptContent(entries)) {
+    return readAgyConversation(file, options);
   }
   const conversationEntries = entries.filter((e) => {
     if (e.type === "message") {
@@ -1848,68 +2599,270 @@ function summarizeArgs(args) {
   return parts.join(", ");
 }
 
-// src/refresher.ts
-var Refresher = class {
-  constructor(sync, now = Date.now) {
-    this.sync = sync;
-    this.now = now;
+// src/tools.ts
+var WARMING_NOTE = "Note: session index warming (initial sync still running), so results may be incomplete.";
+var REFRESH_PENDING_NOTE = "Note: session index refresh still running, so the newest sessions may be missing.";
+function currentHome2() {
+  return process.env.HOME || homedir4();
+}
+function expandHome2(p) {
+  const home = currentHome2();
+  if (p === "~") return home;
+  if (p.startsWith("~/")) return join6(home, p.slice(2));
+  return p;
+}
+function formatDisplayPath(filePath) {
+  const home = process.env.HOME || "";
+  if (home && filePath.startsWith(home)) {
+    return "~" + filePath.slice(home.length);
   }
-  sync;
-  now;
-  inflight = null;
-  /** Start time of the last successful sync; null before the first one. */
-  lastSuccessAt = null;
-  /** Run a sync, or join the one in flight. */
-  run(callbacks) {
-    if (this.inflight) return this.inflight;
-    const startedAt = this.now();
-    const run = this.sync(callbacks).then((result) => {
-      this.lastSuccessAt = startedAt;
-      return result;
-    });
-    this.inflight = run;
-    run.then(
-      () => this.clear(run),
-      () => this.clear(run)
-    );
-    return run;
+  return filePath;
+}
+function textResult(text, details = {}, isError = false) {
+  const out = {
+    content: [{ type: "text", text }],
+    details
+  };
+  if (isError) out.isError = true;
+  return out;
+}
+function parseOptionalSource(raw) {
+  if (raw === void 0) return { ok: true, value: void 0 };
+  if (raw === "pi" || raw === "agy") return { ok: true, value: raw };
+  return { ok: false, message: `Invalid source "${String(raw)}": expected "pi" or "agy".` };
+}
+function clampInt(raw, fallback, min, max) {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
+  return Math.max(min, Math.min(Math.floor(raw), max));
+}
+function getAllowedSessionRoots(config) {
+  const home = currentHome2();
+  const candidates = [
+    join6(home, ".pi", "agent", "sessions"),
+    join6(home, ".pi", "agent", "sessions-archive"),
+    ...process.env.PI_SESSION_DIR ? [process.env.PI_SESSION_DIR] : [],
+    ...process.env.PI_SESSION_ARCHIVE_DIR ? [process.env.PI_SESSION_ARCHIVE_DIR] : [],
+    ...config?.sessionDir ? [config.sessionDir] : [],
+    ...config?.archiveDir ? [config.archiveDir] : [],
+    ...config?.extraSessionDirs ?? [],
+    ...config?.extraArchiveDirs ?? [],
+    ...resolveAntigravityDirs({
+      antigravityDirs: config?.antigravityDirs,
+      antigravityEnabled: config?.antigravityEnabled,
+      sessionDir: config?.sessionDir
+    })
+  ];
+  const seen = /* @__PURE__ */ new Set();
+  const roots = [];
+  for (const dir of candidates) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const abs = resolve2(expandHome2(trimmed));
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    roots.push(abs);
   }
-  isStale(maxAgeMs) {
-    return this.lastSuccessAt === null || this.now() - this.lastSuccessAt >= maxAgeMs;
-  }
-  /**
-   * Refresh when the last successful sync is at least `maxAgeMs` old. Waits
-   * at most `waitCapMs`; on "timeout" the sync keeps running in the
-   * background and the caller answers from the index as it is.
-   */
-  async refreshIfStale(maxAgeMs, waitCapMs) {
-    if (!this.isStale(maxAgeMs)) return "fresh";
-    let timer;
-    const cap = new Promise((resolve2) => {
-      timer = setTimeout(() => resolve2("timeout"), waitCapMs);
-    });
+  return roots;
+}
+function isWithinDir(target, root) {
+  if (target === root) return true;
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return target.startsWith(prefix);
+}
+function isPathWithinAllowedRoots(filePath, allowedRoots) {
+  const resolvedRoots = allowedRoots.map((r) => resolve2(r));
+  const realRoots = resolvedRoots.map((r) => {
     try {
-      return await Promise.race([
-        this.run().then(
-          () => "refreshed",
-          () => "failed"
-        ),
-        cap
-      ]);
-    } finally {
-      clearTimeout(timer);
+      return realpathSync(r);
+    } catch {
+      return r;
+    }
+  });
+  const resolvedPath = resolve2(filePath);
+  try {
+    const realPath = realpathSync(resolvedPath);
+    return realRoots.some((root) => isWithinDir(realPath, root));
+  } catch {
+    return resolvedRoots.some((root) => isWithinDir(resolvedPath, root));
+  }
+}
+async function executeSessionSearch(params, ctx) {
+  if (typeof params.query !== "string" || !params.query.trim()) {
+    return textResult("Invalid arguments: `query` must be a non-empty string.", {}, true);
+  }
+  if (params.project !== void 0 && typeof params.project !== "string") {
+    return textResult("Invalid arguments: `project` must be a string.", {}, true);
+  }
+  const sourceRes = parseOptionalSource(params.source);
+  if (!sourceRes.ok) return textResult(sourceRes.message, {}, true);
+  const index = ctx.getUsableIndex();
+  if (typeof index === "string") {
+    return textResult(index, {}, index.startsWith("Session index unavailable"));
+  }
+  const refreshNote = await ctx.refreshBeforeAnswer();
+  const warming = ctx.isWarming();
+  const note = warming ? `${WARMING_NOTE}
+
+` : refreshNote;
+  const limit = clampInt(params.limit, 10, 1, 25);
+  const query = params.query;
+  const project = params.project;
+  const source = sourceRes.value;
+  const indexSize = await index.size();
+  if (indexSize === 0) {
+    return textResult(
+      warming ? "Session index warming: no sessions indexed yet. Try again in a moment." : "Session index is empty."
+    );
+  }
+  const results = await index.search(query, limit, project, source);
+  if (results.length === 0) {
+    const scopeParts2 = [
+      project ? `project "${project}"` : "",
+      source ? `source "${source}"` : ""
+    ].filter(Boolean);
+    const scope = scopeParts2.length > 0 ? ` in ${scopeParts2.join(", ")}` : "";
+    return textResult(`${note}No relevant sessions found for: "${query}"${scope}`);
+  }
+  const output = results.map((r, i) => {
+    const sSource = r.session.source ?? "pi";
+    const score = (r.score * 100).toFixed(1);
+    const displayFile = formatDisplayPath(r.session.file);
+    return [
+      `### ${i + 1}. [${sSource}] ${r.session.name || truncate2(r.session.firstUserMessage, 80)} (${score}% match)`,
+      `File: ${displayFile}`,
+      `ID: ${r.session.id}`,
+      `Source: ${sSource}`,
+      `Date: ${r.session.startedAt.split("T")[0]} | CWD: ${r.session.cwd}`,
+      r.summary
+    ].join("\n");
+  }).join("\n\n---\n\n");
+  const scopeParts = [
+    project ? `scoped to "${project}"` : "",
+    source ? `source=${source}` : ""
+  ].filter(Boolean);
+  const scopeNote = scopeParts.length > 0 ? ` ${scopeParts.join(" ")}` : "";
+  const header = `${note}Found ${results.length} sessions for "${query}"${scopeNote} (${indexSize} sessions indexed):
+
+`;
+  return textResult(header + output, {
+    resultCount: results.length,
+    indexSize,
+    project,
+    source,
+    warming
+  });
+}
+async function executeSessionList(params, ctx) {
+  if (params.project !== void 0 && typeof params.project !== "string") {
+    return textResult("Invalid arguments: `project` must be a string.", {}, true);
+  }
+  if (params.after !== void 0 && typeof params.after !== "string") {
+    return textResult("Invalid arguments: `after` must be an ISO date string.", {}, true);
+  }
+  if (params.before !== void 0 && typeof params.before !== "string") {
+    return textResult("Invalid arguments: `before` must be an ISO date string.", {}, true);
+  }
+  if (params.archived !== void 0 && typeof params.archived !== "boolean") {
+    return textResult("Invalid arguments: `archived` must be a boolean.", {}, true);
+  }
+  const sourceRes = parseOptionalSource(params.source);
+  if (!sourceRes.ok) return textResult(sourceRes.message, {}, true);
+  const index = ctx.getUsableIndex();
+  if (typeof index === "string") {
+    return textResult(index, {}, index.startsWith("Session index unavailable"));
+  }
+  const refreshNote = await ctx.refreshBeforeAnswer();
+  const warming = ctx.isWarming();
+  const note = warming ? `${WARMING_NOTE}
+
+` : refreshNote;
+  const indexSize = await index.size();
+  if (indexSize === 0) {
+    return textResult(
+      warming ? "Session index warming: no sessions indexed yet. Try again in a moment." : "Session index is empty."
+    );
+  }
+  const limit = clampInt(params.limit, 20, 1, 50);
+  const sessions = await index.list({
+    project: params.project,
+    after: params.after,
+    before: params.before,
+    archived: params.archived,
+    source: sourceRes.value,
+    limit
+  });
+  if (sessions.length === 0) {
+    return textResult(`${note}No sessions match the filters.`);
+  }
+  const output = sessions.map((s, i) => {
+    const sSource = s.source ?? "pi";
+    const name = s.name || truncate2(s.firstUserMessage, 60);
+    const date = s.startedAt.split("T")[0];
+    const tools = s.toolCalls.slice(0, 3).map((t) => t.name).join(", ");
+    const arch = s.archived ? " (archived)" : "";
+    const displayFile = formatDisplayPath(s.file);
+    return `${i + 1}. [${sSource}] **${name}** \u2014 ${date}${arch}
+   ID: ${s.id} | CWD: ${s.cwd} | ${s.userMessageCount} msgs | Tools: ${tools}
+   File: ${displayFile}`;
+  }).join("\n\n");
+  const header = `${note}${sessions.length} sessions (${indexSize} total indexed):
+
+`;
+  return textResult(header + output, { resultCount: sessions.length, warming });
+}
+async function executeSessionRead(params, ctx) {
+  if (typeof params.session !== "string" || !params.session.trim()) {
+    return textResult("Invalid arguments: `session` must be a non-empty string.", {}, true);
+  }
+  if (params.include_tools !== void 0 && typeof params.include_tools !== "boolean") {
+    return textResult("Invalid arguments: `include_tools` must be a boolean.", {}, true);
+  }
+  let filePath = params.session;
+  if (!filePath.endsWith(".jsonl") && !filePath.includes("/") && !filePath.includes("\\")) {
+    const index = ctx.getUsableIndex();
+    if (typeof index === "string") {
+      return textResult(index, {}, index.startsWith("Session index unavailable"));
+    }
+    const refreshNote = await ctx.refreshBeforeAnswer();
+    const entry = await index.get(filePath);
+    if (entry) {
+      filePath = entry.session.file;
+    } else {
+      const pending = ctx.isWarming() ? WARMING_NOTE : refreshNote.trim();
+      const note = pending ? `
+
+${pending}` : "";
+      return textResult(
+        `Session not found: "${params.session}". Use session_search or session_list to find the session file path.${note}`,
+        {},
+        true
+      );
     }
   }
-  clear(run) {
-    if (this.inflight === run) this.inflight = null;
+  filePath = expandHome2(filePath);
+  const allowedRoots = ctx.getAllowedRoots();
+  if (!isPathWithinAllowedRoots(filePath, allowedRoots)) {
+    return textResult(
+      `Access denied: path "${filePath}" is outside the allowed session directories.`,
+      {},
+      true
+    );
   }
-};
+  const offset = clampInt(params.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  const limit = clampInt(params.limit, 50, 1, 100);
+  const includeTools = params.include_tools ?? false;
+  const output = readSessionConversation(filePath, {
+    offset,
+    limit,
+    includeTools
+  });
+  return textResult(output, { file: filePath }, output.startsWith("Error reading session:"));
+}
 
 // src/index.ts
-import { existsSync as existsSync4 } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-var INDEX_WORKER_FILE = fileURLToPath(new URL("../dist/index-worker.js", import.meta.url));
+import { existsSync as existsSync5 } from "node:fs";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+var INDEX_WORKER_FILE = fileURLToPath2(new URL("../dist/index-worker.js", import.meta.url));
 var PRIMER_WAIT_MS = 1e3;
 var useIndexWorker = true;
 var indexWorkerFile = INDEX_WORKER_FILE;
@@ -1917,33 +2870,8 @@ function _setIndexWorkerEnabled(enabled, file = INDEX_WORKER_FILE) {
   useIndexWorker = enabled;
   indexWorkerFile = file;
 }
-var WARMING_NOTE = "Note: session index warming (initial sync still running), so results may be incomplete.";
-var REFRESH_PENDING_NOTE = "Note: session index refresh still running, so the newest sessions may be missing.";
 function withReloadHint(cause) {
   return `${cause.replace(/\.$/, "")}. Run /reload to restart indexing.`;
-}
-function textResult(text, details = {}) {
-  return { content: [{ type: "text", text }], details };
-}
-function resolveSyncAction(rawInterval) {
-  if (rawInterval === void 0) return { mode: "on-demand" };
-  if (rawInterval === -1) return { mode: "disabled" };
-  if (rawInterval <= 0) return { mode: "on-demand", fallback: true };
-  return { mode: "timer", intervalMs: rawInterval };
-}
-function resolveStaleAfter(raw) {
-  if (raw === void 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS };
-  if (raw < 0) return { staleAfterMs: DEFAULT_STALE_AFTER_MS, fallback: true };
-  return { staleAfterMs: raw };
-}
-function resolveInitialSyncAction(rawDelay) {
-  if (rawDelay === void 0)
-    return { skip: false, delayMs: DEFAULT_INITIAL_DELAY_MS };
-  if (rawDelay === -1) return { skip: true };
-  if (rawDelay < 0) {
-    return { skip: false, delayMs: DEFAULT_INITIAL_DELAY_MS, fallback: true };
-  }
-  return { skip: false, delayMs: rawDelay };
 }
 function isChildProcess() {
   const depth = Number(process.env.PI_SUBAGENT_DEPTH);
@@ -2087,7 +3015,7 @@ ${lines.join("\n")}
     return parts.join(" ");
   }
   function openIndex(options, ctx) {
-    if (!useIndexWorker || !existsSync4(indexWorkerFile)) return createIndexService(options);
+    if (!useIndexWorker || !existsSync5(indexWorkerFile)) return createIndexService(options);
     return spawnIndexWorker(indexWorkerFile, options, (err) => {
       indexState = "failed";
       indexError = withReloadHint(err.message);
@@ -2106,6 +3034,9 @@ ${lines.join("\n")}
           extraArchiveDirs: config?.extraArchiveDirs ?? [],
           sessionDir: config?.sessionDir,
           archiveDir: config?.archiveDir,
+          antigravityDirs: config?.antigravityDirs,
+          antigravityEnabled: config?.antigravityEnabled,
+          includeSubagents: config?.includeSubagents,
           embedder: config?.embedder,
           fusion: config?.fusion
         },
@@ -2153,7 +3084,7 @@ ${lines.join("\n")}
           onError: notifySyncError(ctx)
         }),
         new Promise(
-          (resolve2) => scheduleTimer(() => resolve2(null), SYNC_TIMEOUT_MS)
+          (resolve3) => scheduleTimer(() => resolve3(null), SYNC_TIMEOUT_MS)
         )
       ]);
       const initialSync = async () => {
@@ -2403,14 +3334,21 @@ ${lines.join("\n")}
       }
     }
   });
+  const toolCtx = {
+    getUsableIndex: usableIndex,
+    isWarming: () => indexState === "warming",
+    refreshBeforeAnswer,
+    getAllowedRoots: () => getAllowedSessionRoots(currentConfig)
+  };
   pi.registerTool({
     name: "session_search",
     label: "Session Search",
-    description: "Semantic search over past pi sessions. Returns summaries of the most relevant sessions for a natural language query. Use to find previous work, decisions, debugging sessions, or code changes.",
-    promptSnippet: "Semantic search over past pi sessions \u2014 find previous work, decisions, and context by topic.",
+    description: "Semantic and keyword search over past pi and Antigravity (agy) coding sessions. Returns summaries of the most relevant sessions for a natural language query. Use to find previous work, decisions, debugging sessions, or code changes.",
+    promptSnippet: "Semantic search over past pi and Antigravity sessions \u2014 find previous work, decisions, and context by topic.",
     promptGuidelines: [
       "Use session_search to find past coding sessions relevant to the current task (e.g. 'when did we refactor the auth module', 'previous work on Lambda timeouts').",
       "Pass the optional `project` parameter to limit search to a single project \u2014 use a substring of the project path or slug (e.g. 'pi-session-search').",
+      "Pass the optional `source` parameter ('pi' or 'agy') to filter by session source.",
       "Use session_list for browsing by date/project. Use session_read to dive into a specific session."
     ],
     parameters: Type.Object({
@@ -2420,6 +3358,11 @@ ${lines.join("\n")}
           description: "Filter by project name or path substring (matches projectSlug or cwd, same semantics as session_list)"
         })
       ),
+      source: Type.Optional(
+        Type.Union([Type.Literal("pi"), Type.Literal("agy")], {
+          description: 'Filter by session source: "pi" or "agy"'
+        })
+      ),
       limit: Type.Optional(
         Type.Number({
           description: "Max results to return (default 10, max 25)"
@@ -2427,48 +3370,9 @@ ${lines.join("\n")}
       )
     }),
     async execute(_toolCallId, params) {
-      const index = usableIndex();
-      if (typeof index === "string") return textResult(index);
-      const refreshNote = await refreshBeforeAnswer();
-      const warming = indexState === "warming";
-      const note = warming ? `${WARMING_NOTE}
-
-` : refreshNote;
-      const limit = Math.min(params.limit ?? 10, 25);
       try {
-        const indexSize = await index.size();
-        if (indexSize === 0) {
-          return textResult(
-            warming ? "Session index warming: no sessions indexed yet. Try again in a moment." : "Session index is empty."
-          );
-        }
-        const results = await index.search(params.query, limit, params.project);
-        if (results.length === 0) {
-          const scope = params.project ? ` in project "${params.project}"` : "";
-          return textResult(`${note}No relevant sessions found for: "${params.query}"${scope}`);
-        }
-        const home = process.env.HOME || "";
-        const output = results.map((r, i) => {
-          const score = (r.score * 100).toFixed(1);
-          const displayFile = r.session.file.replace(home, "~");
-          return [
-            `### ${i + 1}. ${r.session.name || truncate2(r.session.firstUserMessage, 80)} (${score}% match)`,
-            `File: ${displayFile}`,
-            `ID: ${r.session.id}`,
-            `Date: ${r.session.startedAt.split("T")[0]} | CWD: ${r.session.cwd}`,
-            r.summary
-          ].join("\n");
-        }).join("\n\n---\n\n");
-        const scopeNote = params.project ? ` scoped to "${params.project}"` : "";
-        const header = `${note}Found ${results.length} sessions for "${params.query}"${scopeNote} (${indexSize} sessions indexed):
-
-`;
-        return textResult(header + output, {
-          resultCount: results.length,
-          indexSize,
-          project: params.project,
-          warming
-        });
+        const res = await executeSessionSearch(params, toolCtx);
+        return { content: res.content, details: res.details };
       } catch (err) {
         throw new Error(`session-search failed: ${err.message}`);
       }
@@ -2477,11 +3381,16 @@ ${lines.join("\n")}
   pi.registerTool({
     name: "session_list",
     label: "Session List",
-    description: "List past pi sessions with optional filters by project, date range, or archive status. Returns session metadata and summaries.",
-    promptSnippet: "List/filter past pi sessions by project, date, or archive status.",
+    description: "List past pi and Antigravity (agy) sessions with optional filters by project, source, date range, or archive status. Returns session metadata and summaries.",
+    promptSnippet: "List/filter past pi and Antigravity sessions by project, source, date, or archive status.",
     parameters: Type.Object({
       project: Type.Optional(
         Type.String({ description: "Filter by project name or path substring" })
+      ),
+      source: Type.Optional(
+        Type.Union([Type.Literal("pi"), Type.Literal("agy")], {
+          description: 'Filter by session source: "pi" or "agy"'
+        })
       ),
       after: Type.Optional(
         Type.String({
@@ -2501,52 +3410,15 @@ ${lines.join("\n")}
       )
     }),
     async execute(_toolCallId, params) {
-      const index = usableIndex();
-      if (typeof index === "string") return textResult(index);
-      const refreshNote = await refreshBeforeAnswer();
-      const warming = indexState === "warming";
-      const note = warming ? `${WARMING_NOTE}
-
-` : refreshNote;
-      const indexSize = await index.size();
-      if (indexSize === 0) {
-        return textResult(
-          warming ? "Session index warming: no sessions indexed yet. Try again in a moment." : "Session index is empty."
-        );
-      }
-      const limit = Math.min(params.limit ?? 20, 50);
-      const sessions = await index.list({
-        project: params.project,
-        after: params.after,
-        before: params.before,
-        archived: params.archived,
-        limit
-      });
-      if (sessions.length === 0) {
-        return textResult(`${note}No sessions match the filters.`);
-      }
-      const home = process.env.HOME || "";
-      const output = sessions.map((s, i) => {
-        const name = s.name || truncate2(s.firstUserMessage, 60);
-        const date = s.startedAt.split("T")[0];
-        const tools = s.toolCalls.slice(0, 3).map((t) => t.name).join(", ");
-        const arch = s.archived ? " (archived)" : "";
-        const displayFile = s.file.replace(home, "~");
-        return `${i + 1}. **${name}** \u2014 ${date}${arch}
-   CWD: ${s.cwd} | ${s.userMessageCount} msgs | Tools: ${tools}
-   File: ${displayFile}`;
-      }).join("\n\n");
-      const header = `${note}${sessions.length} sessions (${indexSize} total indexed):
-
-`;
-      return textResult(header + output, { resultCount: sessions.length, warming });
+      const res = await executeSessionList(params, toolCtx);
+      return { content: res.content, details: res.details };
     }
   });
   pi.registerTool({
     name: "session_read",
     label: "Session Read",
-    description: "Read the full conversation from a past pi session. Provide the session file path or session ID. Supports pagination for large sessions.",
-    promptSnippet: "Read the full conversation from a specific past pi session by file path or ID.",
+    description: "Read the full conversation from a past pi or Antigravity (agy) session. Provide the session file path or session ID. Supports pagination for large sessions.",
+    promptSnippet: "Read the full conversation from a specific past pi or Antigravity session by file path or ID.",
     parameters: Type.Object({
       session: Type.String({
         description: "Session file path (from session_search/session_list results) or session UUID"
@@ -2568,47 +3440,8 @@ ${lines.join("\n")}
       )
     }),
     async execute(_toolCallId, params) {
-      let filePath = params.session;
-      if (!filePath.endsWith(".jsonl") && !filePath.includes("/")) {
-        const index = usableIndex();
-        if (typeof index === "string") return textResult(index);
-        const refreshNote = await refreshBeforeAnswer();
-        const entry = await index.get(filePath);
-        if (entry) {
-          filePath = entry.session.file;
-        } else {
-          const pending = indexState === "warming" ? WARMING_NOTE : refreshNote.trim();
-          const note = pending ? `
-
-${pending}` : "";
-          return textResult(
-            `Session not found: "${params.session}". Use session_search or session_list to find the session file path.${note}`
-          );
-        }
-      }
-      if (filePath.startsWith("~")) {
-        filePath = filePath.replace("~", process.env.HOME || "");
-      }
-      const home = process.env.HOME || "";
-      const allowedRoots = [
-        resolve(home, ".pi", "agent", "sessions"),
-        resolve(home, ".pi", "agent", "sessions-archive"),
-        ...(currentConfig?.extraSessionDirs ?? []).map((d) => resolve(d)),
-        ...(currentConfig?.extraArchiveDirs ?? []).map((d) => resolve(d))
-      ];
-      const resolvedPath = resolve(filePath);
-      if (!allowedRoots.some((root) => resolvedPath.startsWith(root + "/") || resolvedPath === root)) {
-        return textResult(
-          `Access denied: path "${filePath}" is outside the allowed session directories.`
-        );
-      }
-      const limit = Math.min(params.limit ?? 50, 100);
-      const output = readSessionConversation(filePath, {
-        offset: params.offset ?? 0,
-        limit,
-        includeTools: params.include_tools ?? false
-      });
-      return textResult(output, { file: filePath });
+      const res = await executeSessionRead(params, toolCtx);
+      return { content: res.content, details: res.details };
     }
   });
 }

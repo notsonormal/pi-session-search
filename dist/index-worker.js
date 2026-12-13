@@ -215,42 +215,544 @@ var OllamaEmbedder = class {
 };
 
 // src/fts-index.ts
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 import { mkdirSync, statSync as statSync2 } from "node:fs";
-import { join as join2 } from "node:path";
+import { join as join3 } from "node:path";
 
 // src/parser.ts
-import { readFileSync, readdirSync, existsSync, openSync, readSync, closeSync } from "node:fs";
-import { join, basename, dirname } from "node:path";
+import { readFileSync as readFileSync2, readdirSync as readdirSync2, existsSync as existsSync2, openSync, readSync, closeSync } from "node:fs";
+import { join as join2, basename as basename2, dirname as dirname2 } from "node:path";
+
+// src/sources/agy.ts
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  statSync
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+
+// src/utils.ts
+function createYielder(budgetMs = 8) {
+  let last = performance.now();
+  return {
+    due: () => performance.now() - last >= budgetMs,
+    async yield() {
+      await new Promise((r) => setImmediate(r));
+      last = performance.now();
+    }
+  };
+}
+function truncate2(s, max) {
+  return s.length <= max ? s : s.slice(0, max) + "\u2026";
+}
+function slugToProject(slug) {
+  if (!slug.startsWith("--") || !slug.endsWith("--")) return slug;
+  return slug.slice(2, -2).replace(/-/g, "/");
+}
+function cwdToProjectSlug(cwd) {
+  const trimmed = cwd.trim();
+  if (!trimmed) return "unknown";
+  const normalized = trimmed.length > 1 ? trimmed.replace(/[/\\]+$/, "") : trimmed;
+  return `--${normalized.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+function buildSummary(s) {
+  const lines = [];
+  const name = s.name || truncate2(s.firstUserMessage, 80);
+  const date = s.startedAt.split("T")[0];
+  const project = slugToProject(s.projectSlug);
+  lines.push(`**${name}** (${date})`);
+  lines.push(`Project: ${project} | CWD: ${s.cwd}`);
+  lines.push(
+    `Messages: ${s.userMessageCount} user, ${s.assistantMessageCount} assistant`
+  );
+  if (s.models?.length) {
+    lines.push(`Models: ${s.models.join(", ")}`);
+  }
+  if (s.toolCalls?.length) {
+    const top = s.toolCalls.slice(0, 5).map((t) => `${t.name}(${t.count})`).join(", ");
+    lines.push(`Tools: ${top}`);
+  }
+  if (s.filesModified?.length) {
+    lines.push(`Modified: ${s.filesModified.slice(0, 10).join(", ")}`);
+  }
+  if (s.compactionSummaries?.length) {
+    lines.push(`
+Compaction summaries:`);
+    for (const cs of s.compactionSummaries) {
+      lines.push(truncate2(cs, 500));
+    }
+  }
+  if (s.archived) {
+    lines.push(`(archived)`);
+  }
+  return lines.join("\n");
+}
+
+// src/sources/agy.ts
+var MAX_ASSISTANT_TEXT = 5e4;
+var AGY_ENTRY_TYPES = /* @__PURE__ */ new Set([
+  "USER_INPUT",
+  "PLANNER_RESPONSE",
+  "CHECKPOINT",
+  "GENERIC",
+  "SYSTEM_MESSAGE"
+]);
+function currentHome() {
+  return process.env.HOME || homedir();
+}
+function expandHome(p) {
+  const home = currentHome();
+  if (p === "~") return home;
+  if (p.startsWith("~/")) return join(home, p.slice(2));
+  return p;
+}
+function cleanLine(line) {
+  return line.replace(/^\uFEFF/, "").trim();
+}
+function getDefaultAntigravityDirs() {
+  const home = currentHome();
+  return [
+    join(home, ".gemini", "antigravity-cli", "brain"),
+    join(home, ".gemini", "antigravity", "brain")
+  ];
+}
+function resolveAntigravityDirs(options) {
+  if (options?.antigravityEnabled === false) return [];
+  let rawDirs;
+  if (options?.antigravityDirs !== void 0) {
+    rawDirs = options.antigravityDirs;
+  } else if (process.env.ANTIGRAVITY_BRAIN_DIRS) {
+    const envDirs = process.env.ANTIGRAVITY_BRAIN_DIRS.split(delimiter).map((s) => s.trim()).filter(Boolean);
+    if (envDirs.length > 0) rawDirs = envDirs;
+  }
+  if (rawDirs === void 0) {
+    if (options?.sessionDir !== void 0 || Boolean(process.env.PI_SESSION_DIR)) {
+      return [];
+    }
+    rawDirs = getDefaultAntigravityDirs();
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const resolved = [];
+  for (const dir of rawDirs) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const abs = resolve(expandHome(trimmed));
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    resolved.push(abs);
+  }
+  return resolved;
+}
+function isAgyTranscriptPath(file) {
+  const logsDir = dirname(file);
+  const sysGenDir = dirname(logsDir);
+  return basename(file) === "transcript.jsonl" && basename(logsDir) === "logs" && basename(sysGenDir) === ".system_generated";
+}
+function agySessionIdFromPath(file) {
+  if (!isAgyTranscriptPath(file)) return null;
+  const id = basename(dirname(dirname(dirname(file))));
+  if (!id || id === "." || id === "/") return null;
+  return id;
+}
+function isAgyTranscriptContent(entries) {
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry;
+    if (typeof rec.type === "string" && AGY_ENTRY_TYPES.has(rec.type)) return true;
+    if (typeof rec.step_index === "number" && typeof rec.created_at === "string") return true;
+  }
+  return false;
+}
+var META_SELECT_COLS = "conversation_id, title, workspace_uris, agent_name, parent_conversation_id, nesting_depth";
+function parseWorkspaceUris(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((u) => typeof u === "string" && u.trim().length > 0);
+    }
+  } catch {
+  }
+  return [];
+}
+function rowToMeta(r) {
+  return {
+    conversationId: String(r.conversation_id ?? ""),
+    title: typeof r.title === "string" ? r.title : String(r.title ?? ""),
+    workspaceUris: parseWorkspaceUris(r.workspace_uris),
+    agentName: typeof r.agent_name === "string" ? r.agent_name : String(r.agent_name ?? ""),
+    parentConversationId: typeof r.parent_conversation_id === "string" ? r.parent_conversation_id : String(r.parent_conversation_id ?? ""),
+    nestingDepth: Number(r.nesting_depth ?? 0) || 0
+  };
+}
+function queryMetaRows(db, whereId) {
+  const suffix = whereId !== void 0 ? " WHERE conversation_id = ? LIMIT 1" : "";
+  for (const table of ["conversation_summaries", "conversations"]) {
+    try {
+      const stmt = db.prepare(`SELECT ${META_SELECT_COLS} FROM ${table}${suffix}`);
+      return whereId !== void 0 ? stmt.all(whereId) : stmt.all();
+    } catch {
+    }
+  }
+  return [];
+}
+function loadAgyMetadataMap(brainRoot) {
+  const out = /* @__PURE__ */ new Map();
+  const dbPath = join(dirname(resolve(brainRoot)), "conversation_summaries.db");
+  if (!existsSync(dbPath)) return out;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2000");
+    for (const row of queryMetaRows(db)) {
+      const meta = rowToMeta(row);
+      if (meta.conversationId) out.set(meta.conversationId, meta);
+    }
+  } catch {
+  } finally {
+    try {
+      db?.close();
+    } catch {
+    }
+  }
+  return out;
+}
+function loadAgyMetadataForFile(file) {
+  const id = agySessionIdFromPath(file);
+  if (!id) return null;
+  const brainRoot = dirname(dirname(dirname(dirname(resolve(file)))));
+  const dbPath = join(dirname(brainRoot), "conversation_summaries.db");
+  if (!existsSync(dbPath)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2000");
+    const rows = queryMetaRows(db, id);
+    return rows.length > 0 ? rowToMeta(rows[0]) : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+    }
+  }
+}
+function discoverAgySessionFiles(options) {
+  const roots = resolveAntigravityDirs(options);
+  if (roots.length === 0) return [];
+  const includeSubagents = options?.includeSubagents ?? false;
+  const results = [];
+  for (const brainRoot of roots) {
+    if (!existsSync(brainRoot)) continue;
+    const candidates = [];
+    try {
+      for (const entry of readdirSync(brainRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const transcriptPath = join(
+          brainRoot,
+          entry.name,
+          ".system_generated",
+          "logs",
+          "transcript.jsonl"
+        );
+        if (existsSync(transcriptPath)) {
+          candidates.push({ id: entry.name, file: transcriptPath });
+        }
+      }
+    } catch {
+      continue;
+    }
+    if (candidates.length === 0) continue;
+    const metaMap = loadAgyMetadataMap(brainRoot);
+    for (const { id, file } of candidates) {
+      const meta = metaMap.get(id) ?? null;
+      const isSubagent = meta ? meta.nestingDepth > 0 || meta.parentConversationId !== "" : false;
+      if (isSubagent && !includeSubagents) continue;
+      results.push({
+        file,
+        archived: false,
+        source: "agy",
+        agyMeta: meta,
+        hasAgyMeta: true
+      });
+    }
+  }
+  return results;
+}
+function unwrapAgyArg(val) {
+  if (typeof val !== "string") return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return val;
+  }
+}
+function stripMetadataTags(text) {
+  return text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "").replace(/<SKILL>[\s\S]*?<\/SKILL>/gi, "").replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "");
+}
+function extractAgyUserRequest(content) {
+  if (typeof content !== "string") return "";
+  const matches = [];
+  const re = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/gi;
+  let m;
+  while ((m = re.exec(content)) !== null) {
+    const cleaned = stripMetadataTags(m[1]).trim();
+    if (cleaned) matches.push(cleaned);
+  }
+  if (matches.length > 0) return matches.join("\n");
+  return stripMetadataTags(content).replace(/<\/?USER_REQUEST>/gi, "").trim();
+}
+function extractAgySystemPrompt(content) {
+  if (typeof content !== "string") return "";
+  const match = /<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/i.exec(content);
+  const body = (match ? match[1] : content).trim();
+  const contentIdx = body.indexOf("content=");
+  if (body.startsWith("[Message]") && contentIdx !== -1) {
+    return body.slice(contentIdx + "content=".length).trim();
+  }
+  return body;
+}
+function uriToPath(uri) {
+  const trimmed = uri.trim();
+  if (!trimmed) return "";
+  let p = "";
+  if (trimmed.startsWith("file://")) {
+    try {
+      p = fileURLToPath(trimmed);
+    } catch {
+      const stripped = trimmed.slice("file://".length);
+      p = stripped.startsWith("/") ? stripped : "";
+    }
+  } else if (trimmed.startsWith("/")) {
+    p = trimmed;
+  }
+  if (p.length > 1) p = p.replace(/\/+$/, "");
+  return p;
+}
+function longestCommonDir(paths) {
+  const dirs = paths.filter((p) => typeof p === "string" && p.startsWith("/")).map((p) => {
+    const d = dirname(p);
+    return d.length > 1 ? d.replace(/\/+$/, "") : d;
+  });
+  if (dirs.length === 0) return "";
+  const splitDirs = dirs.map((d) => d.split("/").filter(Boolean));
+  let prefix = splitDirs[0];
+  for (let i = 1; i < splitDirs.length; i++) {
+    const segs = splitDirs[i];
+    let j = 0;
+    while (j < prefix.length && j < segs.length && prefix[j] === segs[j]) {
+      j++;
+    }
+    prefix = prefix.slice(0, j);
+    if (prefix.length === 0) return "";
+  }
+  return prefix.length > 0 ? "/" + prefix.join("/") : "";
+}
+function resolveAgyCwd(meta, filesRead, filesModified) {
+  if (meta?.workspaceUris?.length) {
+    for (const uri of meta.workspaceUris) {
+      const p = uriToPath(uri);
+      if (p) return p;
+    }
+  }
+  return longestCommonDir([...filesRead, ...filesModified]);
+}
+function unwrapArgsObject(rawArgs) {
+  const unwrapped = unwrapAgyArg(rawArgs);
+  if (!unwrapped || typeof unwrapped !== "object" || Array.isArray(unwrapped)) return null;
+  return unwrapped;
+}
+function readToolStringArg(args, keys) {
+  if (!args) return null;
+  for (const key of keys) {
+    if (!(key in args)) continue;
+    const unwrapped = unwrapAgyArg(args[key]);
+    if (typeof unwrapped === "string" && unwrapped.trim()) {
+      return unwrapped.trim();
+    }
+  }
+  return null;
+}
+function parseAgyLines(raw) {
+  const entries = [];
+  for (const line of raw.split("\n")) {
+    const cleaned = cleanLine(line);
+    if (!cleaned) continue;
+    try {
+      const obj = JSON.parse(cleaned);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        entries.push(obj);
+      }
+    } catch {
+    }
+  }
+  return entries;
+}
+function parseAgySession(file, options) {
+  let raw;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+  const entries = parseAgyLines(raw);
+  if (entries.length === 0 || !isAgyTranscriptContent(entries)) return null;
+  const meta = options?.hasAgyMeta ? options.agyMeta ?? null : options?.agyMeta !== void 0 ? options.agyMeta : loadAgyMetadataForFile(file);
+  const id = agySessionIdFromPath(file) ?? (meta?.conversationId || basename(dirname(file)) || basename(file));
+  const models = /* @__PURE__ */ new Set();
+  const toolCallMap = /* @__PURE__ */ new Map();
+  const filesRead = /* @__PURE__ */ new Set();
+  const filesModified = /* @__PURE__ */ new Set();
+  const userMessages = [];
+  const compactionSummaries = [];
+  let assistantText = "";
+  let firstTimestamp = "";
+  let lastTimestamp = "";
+  let totalTokens = 0;
+  let userMsgCount = 0;
+  let assistantMsgCount = 0;
+  let firstSystemKickoff = "";
+  for (const entry of entries) {
+    if (typeof entry.created_at === "string" && entry.created_at) {
+      if (!firstTimestamp) firstTimestamp = entry.created_at;
+      lastTimestamp = entry.created_at;
+    }
+    switch (entry.type) {
+      case "USER_INPUT": {
+        userMsgCount++;
+        const text = extractAgyUserRequest(entry.content ?? "");
+        if (text) userMessages.push(text);
+        break;
+      }
+      case "SYSTEM_MESSAGE": {
+        if (!firstSystemKickoff && typeof entry.content === "string") {
+          const prompt = extractAgySystemPrompt(entry.content);
+          if (prompt) firstSystemKickoff = prompt;
+        }
+        break;
+      }
+      case "PLANNER_RESPONSE": {
+        assistantMsgCount++;
+        if (typeof entry.model === "string" && entry.model.trim()) {
+          models.add(entry.model.trim());
+        }
+        const inTok = typeof entry.input_tokens === "number" ? entry.input_tokens : 0;
+        const outTok = typeof entry.output_tokens === "number" ? entry.output_tokens : 0;
+        totalTokens += inTok + outTok;
+        if (typeof entry.content === "string" && entry.content.length > 0 && assistantText.length < MAX_ASSISTANT_TEXT) {
+          assistantText += entry.content + "\n";
+        }
+        if (Array.isArray(entry.tool_calls)) {
+          for (const tc of entry.tool_calls) {
+            if (!tc || typeof tc !== "object") continue;
+            const toolName = typeof tc.name === "string" ? tc.name : "";
+            if (!toolName) continue;
+            toolCallMap.set(toolName, (toolCallMap.get(toolName) ?? 0) + 1);
+            const args = unwrapArgsObject(tc.args);
+            if (toolName === "read_file") {
+              const path = readToolStringArg(args, ["Path"]);
+              if (path) filesRead.add(path);
+            } else if (toolName === "edit_file" || toolName === "write_file") {
+              const path = readToolStringArg(args, ["Path", "TargetFile"]);
+              if (path) filesModified.add(path);
+            }
+          }
+        }
+        break;
+      }
+      case "CHECKPOINT": {
+        if (typeof entry.content === "string" && entry.content.trim()) {
+          compactionSummaries.push(entry.content);
+        }
+        break;
+      }
+    }
+  }
+  if (userMsgCount === 0 && options?.includeSubagents && firstSystemKickoff) {
+    userMsgCount = 1;
+    userMessages.push(firstSystemKickoff);
+  }
+  if (!firstTimestamp) {
+    try {
+      firstTimestamp = statSync(file).mtime.toISOString();
+    } catch {
+      firstTimestamp = "";
+    }
+  }
+  if (!lastTimestamp) lastTimestamp = firstTimestamp;
+  const filesReadList = Array.from(filesRead).slice(0, 100);
+  const filesModifiedList = Array.from(filesModified).slice(0, 100);
+  const cwd = resolveAgyCwd(meta, filesReadList, filesModifiedList);
+  const projectSlug = cwd ? cwdToProjectSlug(cwd) : "unknown";
+  const name = meta?.title?.trim() ? meta.title.trim() : void 0;
+  const toolCalls = Array.from(toolCallMap.entries()).map(([tName, count]) => ({ name: tName, count })).sort((a, b) => b.count - a.count);
+  return {
+    file,
+    id,
+    source: "agy",
+    startedAt: firstTimestamp,
+    endedAt: lastTimestamp,
+    cwd,
+    name,
+    archived: false,
+    projectSlug,
+    models: Array.from(models),
+    userMessageCount: userMsgCount,
+    assistantMessageCount: assistantMsgCount,
+    toolCalls,
+    filesRead: filesReadList,
+    filesModified: filesModifiedList,
+    firstUserMessage: userMessages[0] ?? "",
+    userMessages,
+    assistantText: assistantText.slice(0, MAX_ASSISTANT_TEXT),
+    compactionSummaries,
+    branchSummaries: [],
+    totalCost: 0,
+    totalTokens
+  };
+}
+
+// src/parser.ts
 function getDefaultSessionDir() {
-  return process.env.PI_SESSION_DIR || join(process.env.HOME || "~", ".pi", "agent", "sessions");
+  return process.env.PI_SESSION_DIR || join2(process.env.HOME || "~", ".pi", "agent", "sessions");
 }
 function getDefaultArchiveDir() {
-  return process.env.PI_SESSION_ARCHIVE_DIR || join(process.env.HOME || "~", ".pi", "agent", "sessions-archive");
+  return process.env.PI_SESSION_ARCHIVE_DIR || join2(process.env.HOME || "~", ".pi", "agent", "sessions-archive");
 }
-function discoverSessionFiles(extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir) {
+function discoverSessionFiles(extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, sourceOptions) {
   const sDirs = [sessionDir ?? getDefaultSessionDir(), ...extraSessionDirs];
   const aDirs = [archiveDir ?? getDefaultArchiveDir(), ...extraArchiveDirs];
   const results = [];
   for (const dir of sDirs) {
-    if (!existsSync(dir)) continue;
+    if (!existsSync2(dir)) continue;
     for (const entry of walkJsonl(dir)) {
-      results.push({ file: entry, archived: false });
+      results.push({ file: entry, archived: false, source: "pi" });
     }
   }
   for (const dir of aDirs) {
-    if (!existsSync(dir)) continue;
+    if (!existsSync2(dir)) continue;
     for (const entry of walkJsonl(dir)) {
-      results.push({ file: entry, archived: true });
+      results.push({ file: entry, archived: true, source: "pi" });
     }
+  }
+  for (const agyFile of discoverAgySessionFiles({
+    ...sourceOptions,
+    sessionDir
+  })) {
+    results.push(agyFile);
   }
   return results;
 }
 function walkJsonl(dir) {
   const files = [];
   try {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
+    for (const entry of readdirSync2(dir, { withFileTypes: true })) {
+      const full = join2(dir, entry.name);
       if (entry.isDirectory()) {
         files.push(...walkJsonl(full));
       } else if (entry.name.endsWith(".jsonl") && entry.name !== "pins.json" && entry.name !== "active-sessions.json") {
@@ -262,6 +764,9 @@ function walkJsonl(dir) {
   return files;
 }
 function readSessionId(file) {
+  if (isAgyTranscriptPath(file)) {
+    return agySessionIdFromPath(file);
+  }
   try {
     const fd = openSync(file, "r");
     try {
@@ -278,14 +783,17 @@ function readSessionId(file) {
     return null;
   }
 }
-var MAX_ASSISTANT_TEXT = 5e4;
-function cleanLine(line) {
+var MAX_ASSISTANT_TEXT2 = 5e4;
+function cleanLine2(line) {
   return line.replace(/^\uFEFF/, "").trim();
 }
-function parseSession(file, archived) {
+function parseSession(file, archived, options) {
+  if (isAgyTranscriptPath(file)) {
+    return parseAgySession(file, options);
+  }
   let raw;
   try {
-    raw = readFileSync(file, "utf8");
+    raw = readFileSync2(file, "utf8");
   } catch {
     return null;
   }
@@ -294,7 +802,7 @@ function parseSession(file, archived) {
   let header = null;
   const entries = [];
   for (const line of lines) {
-    const cleaned = cleanLine(line);
+    const cleaned = cleanLine2(line);
     if (!cleaned) continue;
     try {
       const obj = JSON.parse(cleaned);
@@ -306,8 +814,13 @@ function parseSession(file, archived) {
     } catch {
     }
   }
-  if (!header) return null;
-  const parentDir = basename(dirname(file));
+  if (!header) {
+    if (isAgyTranscriptContent(entries)) {
+      return parseAgySession(file, options);
+    }
+    return null;
+  }
+  const parentDir = basename2(dirname2(file));
   const projectSlug = parentDir.startsWith("--") ? parentDir : "unknown";
   const models = /* @__PURE__ */ new Set();
   const toolCallMap = /* @__PURE__ */ new Map();
@@ -345,7 +858,7 @@ function parseSession(file, archived) {
           }
           if (Array.isArray(msg.content)) {
             for (const block of msg.content) {
-              if (block.type === "text" && assistantText.length < MAX_ASSISTANT_TEXT) {
+              if (block.type === "text" && assistantText.length < MAX_ASSISTANT_TEXT2) {
                 assistantText += block.text + "\n";
               }
               if (block.type === "toolCall") {
@@ -388,6 +901,7 @@ function parseSession(file, archived) {
   return {
     file,
     id: header.id,
+    source: "pi",
     startedAt: header.timestamp,
     endedAt: lastTimestamp,
     cwd: header.cwd,
@@ -402,7 +916,7 @@ function parseSession(file, archived) {
     filesModified: Array.from(filesModified).slice(0, 100),
     firstUserMessage: userMessages[0] ?? "",
     userMessages,
-    assistantText: assistantText.slice(0, MAX_ASSISTANT_TEXT),
+    assistantText: assistantText.slice(0, MAX_ASSISTANT_TEXT2),
     compactionSummaries,
     branchSummaries,
     totalCost,
@@ -427,64 +941,13 @@ function extractPathFromToolResult(_entry, msg) {
   return null;
 }
 
-// src/utils.ts
-function createYielder(budgetMs = 8) {
-  let last = performance.now();
-  return {
-    due: () => performance.now() - last >= budgetMs,
-    async yield() {
-      await new Promise((r) => setImmediate(r));
-      last = performance.now();
-    }
-  };
-}
-function truncate2(s, max) {
-  return s.length <= max ? s : s.slice(0, max) + "\u2026";
-}
-function slugToProject(slug) {
-  if (!slug.startsWith("--") || !slug.endsWith("--")) return slug;
-  return slug.slice(2, -2).replace(/-/g, "/");
-}
-function buildSummary(s) {
-  const lines = [];
-  const name = s.name || truncate2(s.firstUserMessage, 80);
-  const date = s.startedAt.split("T")[0];
-  const project = slugToProject(s.projectSlug);
-  lines.push(`**${name}** (${date})`);
-  lines.push(`Project: ${project} | CWD: ${s.cwd}`);
-  lines.push(
-    `Messages: ${s.userMessageCount} user, ${s.assistantMessageCount} assistant`
-  );
-  if (s.models?.length) {
-    lines.push(`Models: ${s.models.join(", ")}`);
-  }
-  if (s.toolCalls?.length) {
-    const top = s.toolCalls.slice(0, 5).map((t) => `${t.name}(${t.count})`).join(", ");
-    lines.push(`Tools: ${top}`);
-  }
-  if (s.filesModified?.length) {
-    lines.push(`Modified: ${s.filesModified.slice(0, 10).join(", ")}`);
-  }
-  if (s.compactionSummaries?.length) {
-    lines.push(`
-Compaction summaries:`);
-    for (const cs of s.compactionSummaries) {
-      lines.push(truncate2(cs, 500));
-    }
-  }
-  if (s.archived) {
-    lines.push(`(archived)`);
-  }
-  return lines.join("\n");
-}
-
 // src/fts5-probe.ts
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 var cached = null;
 function assertFts5Available() {
   if (cached === true) return;
   if (cached === false) throw new Error(fts5ErrorMessage());
-  const db = new DatabaseSync(":memory:");
+  const db = new DatabaseSync2(":memory:");
   try {
     db.exec("CREATE VIRTUAL TABLE _fts5_probe USING fts5(x)");
     cached = true;
@@ -675,19 +1138,25 @@ var FtsSessionIndex = class {
   extraArchiveDirs;
   sessionDir;
   archiveDir;
-  constructor(indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir) {
+  sourceOptions;
+  constructor(indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, sourceOptions = {}) {
     this.indexDir = indexDir;
     this.extraSessionDirs = extraSessionDirs;
     this.extraArchiveDirs = extraArchiveDirs;
     this.sessionDir = sessionDir;
     this.archiveDir = archiveDir;
+    this.sourceOptions = sourceOptions;
     mkdirSync(indexDir, { recursive: true });
-    this.dbPath = join2(indexDir, "sessions-fts.db");
+    this.dbPath = join3(indexDir, "sessions-fts.db");
   }
   async load() {
     assertFts5Available();
-    this.db = new DatabaseSync2(this.dbPath);
+    this.db = new DatabaseSync3(this.dbPath);
     this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+    } catch {
+    }
     let hasSizeBytes = false;
     try {
       this.db.prepare("SELECT sizeBytes FROM sessions LIMIT 0").all();
@@ -765,7 +1234,13 @@ var FtsSessionIndex = class {
     const stats = { headerReads: 0, ftsRowsRead: 0, ftsScans: 0 };
     this.stats = stats;
     this.reconcileMeta(stats);
-    const discovered = discoverSessionFiles(this.extraSessionDirs, this.extraArchiveDirs, this.sessionDir, this.archiveDir);
+    const discovered = discoverSessionFiles(
+      this.extraSessionDirs,
+      this.extraArchiveDirs,
+      this.sessionDir,
+      this.archiveDir,
+      this.sourceOptions
+    );
     let added = 0, updated = 0, removed = 0, moved = 0;
     const pause = createYielder();
     const current = this.meta.readAll();
@@ -773,7 +1248,7 @@ var FtsSessionIndex = class {
     for (const m of current.values()) currentByFile.set(m.file, m);
     const idToFile = /* @__PURE__ */ new Map();
     const seenFiles = /* @__PURE__ */ new Set();
-    for (const { file, archived } of discovered) {
+    for (const { file, archived, agyMeta, hasAgyMeta } of discovered) {
       if (pause.due()) await pause.yield();
       let mtimeMs;
       let sizeBytes;
@@ -789,7 +1264,7 @@ var FtsSessionIndex = class {
       if (!id) continue;
       const existing = idToFile.get(id);
       if (!existing || mtimeMs > existing.mtimeMs) {
-        idToFile.set(id, { file, archived, mtimeMs, sizeBytes });
+        idToFile.set(id, { file, archived, mtimeMs, sizeBytes, agyMeta, hasAgyMeta });
       }
     }
     for (const file of this.headerCache.keys()) {
@@ -846,7 +1321,11 @@ var FtsSessionIndex = class {
         await pause.yield();
         this.db.exec("BEGIN");
       }
-      const session = parseSession(item.file, item.archived);
+      const session = parseSession(item.file, item.archived, {
+        agyMeta: item.agyMeta,
+        hasAgyMeta: item.hasAgyMeta,
+        includeSubagents: this.sourceOptions.includeSubagents
+      });
       if (!session) {
         done++;
         continue;
@@ -932,7 +1411,7 @@ var FtsSessionIndex = class {
     this.headerCache.clear();
     await this.sync(onProgress, onError);
   }
-  async search(query, limit = 10, _signal, project) {
+  async search(query, limit = 10, _signal, project, source) {
     const fts = toFtsQuery(query);
     if (!fts) return [];
     const clauses = ["sessions MATCH ?"];
@@ -942,6 +1421,8 @@ var FtsSessionIndex = class {
       const p = `%${project.toLowerCase()}%`;
       args.push(p, p);
     }
+    const srcClause = sourceFilterClause(source);
+    if (srcClause) clauses.push(srcClause);
     const sql = `SELECT json, summary, bm25(sessions) AS score FROM sessions WHERE ${clauses.join(" AND ")} ORDER BY score LIMIT ?`;
     const rows = this.db.prepare(sql).all(...args, limit);
     return rows.map((r) => {
@@ -971,6 +1452,8 @@ var FtsSessionIndex = class {
       clauses.push("archived = ?");
       args.push(filters.archived ? 1 : 0);
     }
+    const srcClause = sourceFilterClause(filters?.source);
+    if (srcClause) clauses.push(srcClause);
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = filters?.limit ?? 1e3;
     const sql = `SELECT json FROM sessions ${where} ORDER BY startedAt DESC LIMIT ?`;
@@ -996,6 +1479,15 @@ var FtsSessionIndex = class {
     this.db.close();
   }
 };
+function sourceFilterClause(source) {
+  if (source === "pi") {
+    return "(json_extract(json, '$.source') IS NULL OR json_extract(json, '$.source') = 'pi')";
+  }
+  if (source === "agy") {
+    return "json_extract(json, '$.source') = 'agy'";
+  }
+  return null;
+}
 function dropDuplicateRows(db) {
   db.exec(`
     DELETE FROM sessions WHERE rowid IN (
@@ -1022,15 +1514,19 @@ function toFtsQuery(q) {
 }
 
 // src/session-index.ts
-import { readFileSync as readFileSync2, writeFileSync, existsSync as existsSync2, mkdirSync as mkdirSync2, renameSync, statSync as statSync3 } from "node:fs";
-import { join as join3 } from "node:path";
-import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
+import { readFileSync as readFileSync3, writeFileSync, existsSync as existsSync3, mkdirSync as mkdirSync2, renameSync, statSync as statSync3 } from "node:fs";
+import { join as join4 } from "node:path";
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
 var FtsSide = class {
   db;
   constructor(indexDir) {
     assertFts5Available();
-    this.db = new DatabaseSync3(join3(indexDir, "hybrid-fts.db"));
+    this.db = new DatabaseSync4(join4(indexDir, "hybrid-fts.db"));
     this.db.exec("PRAGMA busy_timeout = 5000;");
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+    } catch {
+    }
     this.db.exec(
       "CREATE VIRTUAL TABLE IF NOT EXISTS s USING fts5(id UNINDEXED, name, content, tokenize='porter unicode61')"
     );
@@ -1097,7 +1593,7 @@ function stripHeavyFields(session) {
   };
 }
 var SessionIndex = class {
-  constructor(embedder, indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, fusion = "rrf") {
+  constructor(embedder, indexDir, extraSessionDirs = [], extraArchiveDirs = [], sessionDir, archiveDir, fusion = "rrf", sourceOptions = {}) {
     this.embedder = embedder;
     this.indexDir = indexDir;
     this.extraSessionDirs = extraSessionDirs;
@@ -1105,8 +1601,9 @@ var SessionIndex = class {
     this.sessionDir = sessionDir;
     this.archiveDir = archiveDir;
     this.fusion = fusion;
+    this.sourceOptions = sourceOptions;
     mkdirSync2(indexDir, { recursive: true });
-    this.indexPath = join3(indexDir, "session-index.json");
+    this.indexPath = join4(indexDir, "session-index.json");
     this.fts = new FtsSide(indexDir);
   }
   embedder;
@@ -1116,14 +1613,15 @@ var SessionIndex = class {
   sessionDir;
   archiveDir;
   fusion;
+  sourceOptions;
   data = { version: INDEX_VERSION, sessions: {} };
   indexPath;
   fts;
   /** Load existing index from disk. */
   async load() {
-    if (!existsSync2(this.indexPath)) return;
+    if (!existsSync3(this.indexPath)) return;
     try {
-      const raw = readFileSync2(this.indexPath, "utf8");
+      const raw = readFileSync3(this.indexPath, "utf8");
       const parsed = JSON.parse(raw);
       if (parsed.version === INDEX_VERSION) {
         this.data = parsed;
@@ -1186,7 +1684,8 @@ var SessionIndex = class {
         this.extraSessionDirs,
         this.extraArchiveDirs,
         this.sessionDir,
-        this.archiveDir
+        this.archiveDir,
+        this.sourceOptions
       );
       let added = 0;
       let updated = 0;
@@ -1200,7 +1699,7 @@ var SessionIndex = class {
       for (const [id, entry] of Object.entries(this.data.sessions)) {
         indexedFileToId.set(entry.session.file, id);
       }
-      for (const { file, archived } of discovered) {
+      for (const { file, archived, agyMeta, hasAgyMeta } of discovered) {
         if (pause.due()) await pause.yield();
         let mtimeMs;
         let sizeBytes;
@@ -1219,7 +1718,7 @@ var SessionIndex = class {
         fileToId.set(file, sessionId);
         const existing = idToFile.get(sessionId);
         if (!existing || mtimeMs > existing.mtimeMs) {
-          idToFile.set(sessionId, { file, archived, mtimeMs, sizeBytes });
+          idToFile.set(sessionId, { file, archived, mtimeMs, sizeBytes, agyMeta, hasAgyMeta });
         }
       }
       const discoveredIds = new Set(idToFile.keys());
@@ -1261,7 +1760,11 @@ var SessionIndex = class {
         const parsed = [];
         for (const item of batch) {
           if (pause.due()) await pause.yield();
-          const session = parseSession(item.file, item.archived);
+          const session = parseSession(item.file, item.archived, {
+            agyMeta: item.agyMeta,
+            hasAgyMeta: item.hasAgyMeta,
+            includeSubagents: this.sourceOptions.includeSubagents
+          });
           if (session && session.userMessageCount > 0) {
             parsed.push({ item, session });
           }
@@ -1322,18 +1825,20 @@ var SessionIndex = class {
    * Optional `project` filter matches the same way as `list()`: case-insensitive
    * substring match against projectSlug or cwd.
    */
-  async search(query, limit = 10, signal, project) {
+  async search(query, limit = 10, signal, project, source) {
     let entries = Object.values(this.data.sessions);
     if (entries.length === 0) return [];
-    let allowedIds;
     if (project) {
       const slug = project.toLowerCase();
       entries = entries.filter(
         (e) => e.session.projectSlug.toLowerCase().includes(slug) || e.session.cwd.toLowerCase().includes(slug)
       );
-      if (entries.length === 0) return [];
-      allowedIds = new Set(entries.map((e) => e.session.id));
     }
+    if (source) {
+      entries = entries.filter((e) => (e.session.source ?? "pi") === source);
+    }
+    if (entries.length === 0) return [];
+    const allowedIds = project || source ? new Set(entries.map((e) => e.session.id)) : void 0;
     const queryEmbedding = await this.embedder.embed(query);
     if (signal?.aborted) return [];
     const cosineScored = entries.map((entry) => ({
@@ -1391,6 +1896,9 @@ var SessionIndex = class {
     }
     if (filters?.archived !== void 0) {
       sessions = sessions.filter((s) => s.archived === filters.archived);
+    }
+    if (filters?.source) {
+      sessions = sessions.filter((s) => (s.source ?? "pi") === filters.source);
     }
     sessions.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
     if (filters?.limit) {
@@ -1470,6 +1978,11 @@ function createIndexService(options) {
   };
   return {
     async load() {
+      const sourceOptions = {
+        antigravityDirs: options.antigravityDirs,
+        antigravityEnabled: options.antigravityEnabled,
+        includeSubagents: options.includeSubagents
+      };
       index ??= options.embedder ? new SessionIndex(
         createEmbedder(options.embedder),
         options.indexDir,
@@ -1477,13 +1990,15 @@ function createIndexService(options) {
         options.extraArchiveDirs,
         options.sessionDir,
         options.archiveDir,
-        options.fusion
+        options.fusion,
+        sourceOptions
       ) : new FtsSessionIndex(
         options.indexDir,
         options.extraSessionDirs,
         options.extraArchiveDirs,
         options.sessionDir,
-        options.archiveDir
+        options.archiveDir,
+        sourceOptions
       );
       await index.load();
       return index.size();
@@ -1501,8 +2016,8 @@ function createIndexService(options) {
     },
     // Results drop the raw message text: the tools never show it, and it is
     // the bulk of what would otherwise be cloned across the thread boundary.
-    async search(query, limit, project) {
-      const results = await open().search(query, limit, void 0, project);
+    async search(query, limit, project, source) {
+      const results = await open().search(query, limit, void 0, project, source);
       return results.map((r) => ({ ...r, session: stripHeavyFields(r.session) }));
     },
     async list(filters) {
@@ -1526,13 +2041,13 @@ async function handleWorkerRequest(service2, req, post) {
     onProgress: (msg) => post({ id: req.id, type: "progress", msg }),
     onError: (msg) => post({ id: req.id, type: "notice", msg })
   };
-  const [a, b, c] = req.args;
+  const [a, b, c, d] = req.args;
   try {
     const value = await {
       load: () => service2.load(),
       sync: () => service2.sync(callbacks),
       rebuild: () => service2.rebuild(callbacks),
-      search: () => service2.search(a, b, c),
+      search: () => service2.search(a, b, c, d),
       list: () => service2.list(a),
       get: () => service2.get(a),
       size: () => service2.size(),

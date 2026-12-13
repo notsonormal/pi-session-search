@@ -1,13 +1,23 @@
 import { readFileSync } from "node:fs";
+import {
+  isAgyTranscriptContent,
+  isAgyTranscriptPath,
+  readAgyConversation,
+} from "./sources/agy";
 
 /**
  * Read a session JSONL file and format it as a readable conversation.
+ * Auto-detects Antigravity `transcript.jsonl` vs `pi` session JSONL.
  * Supports offset/limit for pagination of large sessions.
  */
 export function readSessionConversation(
   file: string,
   options?: { offset?: number; limit?: number; includeTools?: boolean }
 ): string {
+  if (isAgyTranscriptPath(file)) {
+    return readAgyConversation(file, options);
+  }
+
   const offset = options?.offset ?? 0;
   const limit = options?.limit ?? 50;
   const includeTools = options?.includeTools ?? false;
@@ -36,6 +46,10 @@ export function readSessionConversation(
     } catch {
       // skip
     }
+  }
+
+  if (!header && isAgyTranscriptContent(entries)) {
+    return readAgyConversation(file, options);
   }
 
   // Filter to conversation-relevant entries

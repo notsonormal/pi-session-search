@@ -11,7 +11,7 @@ import { Worker } from "node:worker_threads";
 import { createEmbedder } from "./embedder";
 import type { EmbedderConfig } from "./embedder";
 import { FtsSessionIndex } from "./fts-index";
-import type { ParsedSession } from "./parser";
+import type { DiscoverySourceOptions, ParsedSession, SessionSource } from "./parser";
 import { SessionIndex, stripHeavyFields } from "./session-index";
 import type { ListFilters, SearchResult } from "./session-index";
 
@@ -22,6 +22,9 @@ export interface IndexOptions {
   extraArchiveDirs: string[];
   sessionDir?: string;
   archiveDir?: string;
+  antigravityDirs?: string[];
+  antigravityEnabled?: boolean;
+  includeSubagents?: boolean;
   embedder?: EmbedderConfig;
   fusion?: "rrf" | "vector-primary";
 }
@@ -48,7 +51,7 @@ export interface IndexService {
   load(): Promise<number>;
   sync(callbacks?: SyncCallbacks): Promise<SyncResult>;
   rebuild(callbacks?: SyncCallbacks): Promise<void>;
-  search(query: string, limit: number, project?: string): Promise<SearchResult[]>;
+  search(query: string, limit: number, project?: string, source?: SessionSource): Promise<SearchResult[]>;
   list(filters?: ListFilters): Promise<ParsedSession[]>;
   get(fileOrId: string): Promise<IndexEntry | undefined>;
   size(): Promise<number>;
@@ -89,6 +92,11 @@ export function createIndexService(options: IndexOptions): IndexService {
 
   return {
     async load() {
+      const sourceOptions: DiscoverySourceOptions = {
+        antigravityDirs: options.antigravityDirs,
+        antigravityEnabled: options.antigravityEnabled,
+        includeSubagents: options.includeSubagents,
+      };
       index ??= options.embedder
         ? new SessionIndex(
             createEmbedder(options.embedder),
@@ -98,6 +106,7 @@ export function createIndexService(options: IndexOptions): IndexService {
             options.sessionDir,
             options.archiveDir,
             options.fusion,
+            sourceOptions,
           )
         : new FtsSessionIndex(
             options.indexDir,
@@ -105,6 +114,7 @@ export function createIndexService(options: IndexOptions): IndexService {
             options.extraArchiveDirs,
             options.sessionDir,
             options.archiveDir,
+            sourceOptions,
           );
       await index.load();
       return index.size();
@@ -123,8 +133,8 @@ export function createIndexService(options: IndexOptions): IndexService {
     },
     // Results drop the raw message text: the tools never show it, and it is
     // the bulk of what would otherwise be cloned across the thread boundary.
-    async search(query, limit, project) {
-      const results = await open().search(query, limit, undefined, project);
+    async search(query, limit, project, source) {
+      const results = await open().search(query, limit, undefined, project, source);
       return results.map((r) => ({ ...r, session: stripHeavyFields(r.session) }));
     },
     async list(filters) {
@@ -212,7 +222,7 @@ export function spawnIndexWorker(
     load: () => call("load"),
     sync: (callbacks) => call("sync", [], callbacks),
     rebuild: (callbacks) => call("rebuild", [], callbacks),
-    search: (query, limit, project) => call("search", [query, limit, project]),
+    search: (query, limit, project, source) => call("search", [query, limit, project, source]),
     list: (filters) => call("list", [filters]),
     get: (fileOrId) => call("get", [fileOrId]),
     size: () => call("size"),
@@ -235,13 +245,13 @@ export async function handleWorkerRequest(
     onProgress: (msg) => post({ id: req.id, type: "progress", msg }),
     onError: (msg) => post({ id: req.id, type: "notice", msg }),
   };
-  const [a, b, c] = req.args as any[];
+  const [a, b, c, d] = req.args as any[];
   try {
     const value = await {
       load: () => service.load(),
       sync: () => service.sync(callbacks),
       rebuild: () => service.rebuild(callbacks),
-      search: () => service.search(a, b, c),
+      search: () => service.search(a, b, c, d),
       list: () => service.list(a),
       get: () => service.get(a),
       size: () => service.size(),

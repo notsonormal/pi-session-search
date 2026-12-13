@@ -1,7 +1,31 @@
-import { readFileSync, readdirSync, statSync, existsSync, openSync, readSync, closeSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, openSync, readSync, closeSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
+import {
+  agySessionIdFromPath,
+  discoverAgySessionFiles,
+  isAgyTranscriptContent,
+  isAgyTranscriptPath,
+  parseAgySession,
+} from "./sources/agy";
+import type { AgyConversationMeta, AgyParseOptions } from "./sources/agy";
 
 // ─── Types ───────────────────────────────────────────────────────────
+
+export type SessionSource = "pi" | "agy";
+
+export interface DiscoverySourceOptions {
+  antigravityDirs?: string[];
+  antigravityEnabled?: boolean;
+  includeSubagents?: boolean;
+}
+
+export interface DiscoveredSessionFile {
+  file: string;
+  archived: boolean;
+  source?: SessionSource;
+  agyMeta?: AgyConversationMeta | null;
+  hasAgyMeta?: boolean;
+}
 
 export interface SessionHeader {
   type: "session";
@@ -25,6 +49,8 @@ export interface ParsedSession {
   file: string;
   /** Session UUID */
   id: string;
+  /** Session origin ("pi" when omitted on legacy rows) */
+  source?: SessionSource;
   /** ISO timestamp of session start */
   startedAt: string;
   /** ISO timestamp of last entry */
@@ -109,24 +135,32 @@ export function discoverSessionFiles(
   extraArchiveDirs: string[] = [],
   sessionDir?: string,
   archiveDir?: string,
-): { file: string; archived: boolean }[] {
+  sourceOptions?: DiscoverySourceOptions,
+): DiscoveredSessionFile[] {
   const sDirs = [sessionDir ?? getDefaultSessionDir(), ...extraSessionDirs];
   const aDirs = [archiveDir ?? getDefaultArchiveDir(), ...extraArchiveDirs];
 
-  const results: { file: string; archived: boolean }[] = [];
+  const results: DiscoveredSessionFile[] = [];
 
   for (const dir of sDirs) {
     if (!existsSync(dir)) continue;
     for (const entry of walkJsonl(dir)) {
-      results.push({ file: entry, archived: false });
+      results.push({ file: entry, archived: false, source: "pi" });
     }
   }
 
   for (const dir of aDirs) {
     if (!existsSync(dir)) continue;
     for (const entry of walkJsonl(dir)) {
-      results.push({ file: entry, archived: true });
+      results.push({ file: entry, archived: true, source: "pi" });
     }
+  }
+
+  for (const agyFile of discoverAgySessionFiles({
+    ...sourceOptions,
+    sessionDir,
+  })) {
+    results.push(agyFile);
   }
 
   return results;
@@ -157,6 +191,9 @@ function walkJsonl(dir: string): string[] {
  * when a session has been moved (e.g. active → archive).
  */
 export function readSessionId(file: string): string | null {
+  if (isAgyTranscriptPath(file)) {
+    return agySessionIdFromPath(file);
+  }
   try {
     const fd = openSync(file, "r");
     try {
@@ -186,8 +223,13 @@ function cleanLine(line: string): string {
 
 export function parseSession(
   file: string,
-  archived: boolean
+  archived: boolean,
+  options?: AgyParseOptions,
 ): ParsedSession | null {
+  if (isAgyTranscriptPath(file)) {
+    return parseAgySession(file, options);
+  }
+
   let raw: string;
   try {
     raw = readFileSync(file, "utf8");
@@ -216,7 +258,12 @@ export function parseSession(
     }
   }
 
-  if (!header) return null;
+  if (!header) {
+    if (isAgyTranscriptContent(entries)) {
+      return parseAgySession(file, options);
+    }
+    return null;
+  }
 
   // Determine project slug from the directory name
   const parentDir = basename(dirname(file));
@@ -317,6 +364,7 @@ export function parseSession(
   return {
     file,
     id: header.id,
+    source: "pi",
     startedAt: header.timestamp,
     endedAt: lastTimestamp,
     cwd: header.cwd,

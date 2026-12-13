@@ -1,8 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { ParsedSession } from "./parser";
+import type { DiscoverySourceOptions, ParsedSession, SessionSource } from "./parser";
 import { discoverSessionFiles, parseSession, readSessionId } from "./parser";
+import type { AgyConversationMeta } from "./sources/agy";
 import type { SearchResult, ListFilters } from "./session-index";
 import { buildSummary, createYielder } from "./utils";
 import { assertFts5Available } from "./fts5-probe";
@@ -42,6 +43,7 @@ export class FtsSessionIndex {
   private extraArchiveDirs: string[];
   private sessionDir?: string;
   private archiveDir?: string;
+  private sourceOptions: DiscoverySourceOptions;
 
   constructor(
     indexDir: string,
@@ -49,12 +51,14 @@ export class FtsSessionIndex {
     extraArchiveDirs: string[] = [],
     sessionDir?: string,
     archiveDir?: string,
+    sourceOptions: DiscoverySourceOptions = {},
   ) {
     this.indexDir = indexDir;
     this.extraSessionDirs = extraSessionDirs;
     this.extraArchiveDirs = extraArchiveDirs;
     this.sessionDir = sessionDir;
     this.archiveDir = archiveDir;
+    this.sourceOptions = sourceOptions;
     mkdirSync(indexDir, { recursive: true });
     this.dbPath = join(indexDir, "sessions-fts.db");
   }
@@ -68,6 +72,11 @@ export class FtsSessionIndex {
 
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+    } catch {
+      // Best-effort WAL mode for concurrent multi-process access
+    }
 
     // Migrate: add sizeBytes column if missing (FTS5 UNINDEXED columns)
     // FTS5 virtual tables don't support ALTER TABLE ADD COLUMN, so we check
@@ -171,7 +180,13 @@ export class FtsSessionIndex {
     // on first use); a no-op that reads two small tables when they match.
     this.reconcileMeta(stats);
 
-    const discovered = discoverSessionFiles(this.extraSessionDirs, this.extraArchiveDirs, this.sessionDir, this.archiveDir);
+    const discovered = discoverSessionFiles(
+      this.extraSessionDirs,
+      this.extraArchiveDirs,
+      this.sessionDir,
+      this.archiveDir,
+      this.sourceOptions,
+    );
 
     let added = 0, updated = 0, removed = 0, moved = 0;
     const pause = createYielder();
@@ -181,9 +196,19 @@ export class FtsSessionIndex {
     for (const m of current.values()) currentByFile.set(m.file, m);
 
     // Build idToFile map from disk (preferring newer mtime on dupes)
-    const idToFile = new Map<string, { file: string; archived: boolean; mtimeMs: number; sizeBytes: number }>();
+    const idToFile = new Map<
+      string,
+      {
+        file: string;
+        archived: boolean;
+        mtimeMs: number;
+        sizeBytes: number;
+        agyMeta?: AgyConversationMeta | null;
+        hasAgyMeta?: boolean;
+      }
+    >();
     const seenFiles = new Set<string>();
-    for (const { file, archived } of discovered) {
+    for (const { file, archived, agyMeta, hasAgyMeta } of discovered) {
       if (pause.due()) await pause.yield();
       let mtimeMs: number;
       let sizeBytes: number;
@@ -197,7 +222,7 @@ export class FtsSessionIndex {
       if (!id) continue;
       const existing = idToFile.get(id);
       if (!existing || mtimeMs > existing.mtimeMs) {
-        idToFile.set(id, { file, archived, mtimeMs, sizeBytes });
+        idToFile.set(id, { file, archived, mtimeMs, sizeBytes, agyMeta, hasAgyMeta });
       }
     }
     for (const file of this.headerCache.keys()) {
@@ -205,7 +230,15 @@ export class FtsSessionIndex {
     }
 
     // Figure out what needs (re-)ingestion
-    const toIngest: { id: string; file: string; archived: boolean; mtimeMs: number; sizeBytes: number }[] = [];
+    const toIngest: {
+      id: string;
+      file: string;
+      archived: boolean;
+      mtimeMs: number;
+      sizeBytes: number;
+      agyMeta?: AgyConversationMeta | null;
+      hasAgyMeta?: boolean;
+    }[] = [];
     const movedUpdates: { id: string; file: string; archived: boolean; mtimeMs: number; sizeBytes: number }[] = [];
     for (const [id, disc] of idToFile.entries()) {
       const cur = current.get(id);
@@ -269,7 +302,11 @@ export class FtsSessionIndex {
         await pause.yield();
         this.db.exec("BEGIN");
       }
-      const session = parseSession(item.file, item.archived);
+      const session = parseSession(item.file, item.archived, {
+        agyMeta: item.agyMeta,
+        hasAgyMeta: item.hasAgyMeta,
+        includeSubagents: this.sourceOptions.includeSubagents,
+      });
       // Unreadable: leave both tables as they are and retry next sync.
       if (!session) { done++; continue; }
       const cur = current.get(item.id);
@@ -364,7 +401,13 @@ export class FtsSessionIndex {
     await this.sync(onProgress, onError);
   }
 
-  async search(query: string, limit = 10, _signal?: AbortSignal, project?: string): Promise<SearchResult[]> {
+  async search(
+    query: string,
+    limit = 10,
+    _signal?: AbortSignal,
+    project?: string,
+    source?: SessionSource,
+  ): Promise<SearchResult[]> {
     const fts = toFtsQuery(query);
     if (!fts) return [];
     const clauses: string[] = ["sessions MATCH ?"];
@@ -374,6 +417,8 @@ export class FtsSessionIndex {
       const p = `%${project.toLowerCase()}%`;
       args.push(p, p);
     }
+    const srcClause = sourceFilterClause(source);
+    if (srcClause) clauses.push(srcClause);
     const sql = `SELECT json, summary, bm25(sessions) AS score FROM sessions WHERE ${clauses.join(" AND ")} ORDER BY score LIMIT ?`;
     const rows = this.db.prepare(sql).all(...args, limit) as any[];
     return rows.map((r) => {
@@ -399,6 +444,8 @@ export class FtsSessionIndex {
       clauses.push("archived = ?");
       args.push(filters.archived ? 1 : 0);
     }
+    const srcClause = sourceFilterClause(filters?.source);
+    if (srcClause) clauses.push(srcClause);
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = filters?.limit ?? 1000;
     const sql = `SELECT json FROM sessions ${where} ORDER BY startedAt DESC LIMIT ?`;
@@ -431,6 +478,20 @@ export class FtsSessionIndex {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────
+
+/**
+ * Zero-migration source filter over the existing `json` UNINDEXED column.
+ * Legacy rows omit `source` and are treated as `"pi"`.
+ */
+function sourceFilterClause(source?: SessionSource): string | null {
+  if (source === "pi") {
+    return "(json_extract(json, '$.source') IS NULL OR json_extract(json, '$.source') = 'pi')";
+  }
+  if (source === "agy") {
+    return "json_extract(json, '$.source') = 'agy'";
+  }
+  return null;
+}
 
 /** Delete all but each id's newest row (by mtime, then rowid). One table scan. */
 function dropDuplicateRows(db: DatabaseSync): void {

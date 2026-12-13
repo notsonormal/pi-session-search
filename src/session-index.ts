@@ -1,8 +1,9 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ParsedSession } from "./parser";
+import type { DiscoverySourceOptions, ParsedSession, SessionSource } from "./parser";
 import { discoverSessionFiles, parseSession, readSessionId } from "./parser";
+import type { AgyConversationMeta } from "./sources/agy";
 import type { Embedder } from "./embedder";
 import { buildContent, toFtsQuery } from "./fts-index";
 import { assertFts5Available } from "./fts5-probe";
@@ -17,6 +18,11 @@ class FtsSide {
     assertFts5Available();
     this.db = new DatabaseSync(join(indexDir, "hybrid-fts.db"));
     this.db.exec("PRAGMA busy_timeout = 5000;");
+    try {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+    } catch {
+      // Best-effort WAL mode for concurrent multi-process access
+    }
     this.db.exec(
       "CREATE VIRTUAL TABLE IF NOT EXISTS s USING fts5(id UNINDEXED, name, content, tokenize='porter unicode61')",
     );
@@ -129,6 +135,7 @@ export class SessionIndex {
     private sessionDir?: string,
     private archiveDir?: string,
     private fusion: "rrf" | "vector-primary" = "rrf",
+    private sourceOptions: DiscoverySourceOptions = {},
   ) {
     mkdirSync(indexDir, { recursive: true });
     this.indexPath = join(indexDir, "session-index.json");
@@ -224,6 +231,7 @@ export class SessionIndex {
       this.extraArchiveDirs,
       this.sessionDir,
       this.archiveDir,
+      this.sourceOptions,
     );
 
     let added = 0;
@@ -238,7 +246,17 @@ export class SessionIndex {
     // in the index we can match by scanning existing entries. For unknown
     // files we do a quick header-only read.
     const fileToId = new Map<string, string>();
-    const idToFile = new Map<string, { file: string; archived: boolean; mtimeMs: number; sizeBytes: number }>();
+    const idToFile = new Map<
+      string,
+      {
+        file: string;
+        archived: boolean;
+        mtimeMs: number;
+        sizeBytes: number;
+        agyMeta?: AgyConversationMeta | null;
+        hasAgyMeta?: boolean;
+      }
+    >();
 
     // Pre-build a file→id lookup of the existing index so the
     // discovered-file matching loop below is O(1) per file instead of
@@ -254,7 +272,7 @@ export class SessionIndex {
       indexedFileToId.set(entry.session.file, id);
     }
 
-    for (const { file, archived } of discovered) {
+    for (const { file, archived, agyMeta, hasAgyMeta } of discovered) {
       if (pause.due()) await pause.yield();
       let mtimeMs: number;
       let sizeBytes: number;
@@ -281,7 +299,7 @@ export class SessionIndex {
       // If multiple files claim the same session ID, prefer the newer one
       const existing = idToFile.get(sessionId);
       if (!existing || mtimeMs > existing.mtimeMs) {
-        idToFile.set(sessionId, { file, archived, mtimeMs, sizeBytes });
+        idToFile.set(sessionId, { file, archived, mtimeMs, sizeBytes, agyMeta, hasAgyMeta });
       }
     }
 
@@ -296,7 +314,15 @@ export class SessionIndex {
     }
 
     // ── Phase 3: Detect moves, new, and changed sessions ─────────────
-    const toEmbed: { id: string; file: string; archived: boolean; mtimeMs: number; sizeBytes: number }[] = [];
+    const toEmbed: {
+      id: string;
+      file: string;
+      archived: boolean;
+      mtimeMs: number;
+      sizeBytes: number;
+      agyMeta?: AgyConversationMeta | null;
+      hasAgyMeta?: boolean;
+    }[] = [];
 
     for (const [id, disc] of idToFile.entries()) {
       const existing = this.data.sessions[id];
@@ -343,7 +369,11 @@ export class SessionIndex {
 
       for (const item of batch) {
         if (pause.due()) await pause.yield();
-        const session = parseSession(item.file, item.archived);
+        const session = parseSession(item.file, item.archived, {
+          agyMeta: item.agyMeta,
+          hasAgyMeta: item.hasAgyMeta,
+          includeSubagents: this.sourceOptions.includeSubagents,
+        });
         if (session && session.userMessageCount > 0) {
           parsed.push({ item, session });
         }
@@ -420,12 +450,12 @@ export class SessionIndex {
     query: string,
     limit: number = 10,
     signal?: AbortSignal,
-    project?: string
+    project?: string,
+    source?: SessionSource,
   ): Promise<SearchResult[]> {
     let entries = Object.values(this.data.sessions);
     if (entries.length === 0) return [];
 
-    let allowedIds: Set<string> | undefined;
     if (project) {
       const slug = project.toLowerCase();
       entries = entries.filter(
@@ -433,9 +463,14 @@ export class SessionIndex {
           e.session.projectSlug.toLowerCase().includes(slug) ||
           e.session.cwd.toLowerCase().includes(slug)
       );
-      if (entries.length === 0) return [];
-      allowedIds = new Set(entries.map((e) => e.session.id));
     }
+    if (source) {
+      entries = entries.filter((e) => (e.session.source ?? "pi") === source);
+    }
+    if (entries.length === 0) return [];
+
+    const allowedIds =
+      project || source ? new Set(entries.map((e) => e.session.id)) : undefined;
 
     const queryEmbedding = await this.embedder.embed(query);
     if (signal?.aborted) return [];
@@ -519,6 +554,10 @@ export class SessionIndex {
       sessions = sessions.filter((s) => s.archived === filters.archived);
     }
 
+    if (filters?.source) {
+      sessions = sessions.filter((s) => (s.source ?? "pi") === filters.source);
+    }
+
     // Sort by start time, newest first
     sessions.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 
@@ -566,6 +605,7 @@ export interface ListFilters {
   after?: string;
   before?: string;
   archived?: boolean;
+  source?: SessionSource;
   limit?: number;
 }
 
