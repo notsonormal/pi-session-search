@@ -2,6 +2,16 @@
 
 ## Unreleased (local patch)
 
+### Added
+
+- In-process sub-agents get `session_search`, `session_list` and `session_read` from the main
+  session's index. pi-inline-subagents marks the session id of each sub-agent session in
+  `globalThis[Symbol.for("pi.subagentSessionIds")]` (a `Set<string>`); a marked session's copy of
+  this extension registers the three tools and forwards them to the main session's tool context,
+  which the main session publishes while its index is open (`src/subagent-share.ts`). The sub-agent
+  opens no index or worker, runs no sync and gets no "Recent Sessions" primer. When the main
+  session has no open index, its tools answer "Session index unavailable".
+
 ### Changed
 
 - The index refreshes on demand instead of every 5 minutes. With `sync.interval` unset there is no

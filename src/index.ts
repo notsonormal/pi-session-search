@@ -26,6 +26,7 @@ import {
   getAllowedSessionRoots,
 } from "./tools";
 import type { ToolRuntimeContext } from "./tools";
+import { forwardingToolContext, isSubagentSession, publishMainToolContext } from "./subagent-share";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { truncate, pathToSlug, formatRelativeDate } from "./utils";
@@ -86,6 +87,8 @@ export default function (pi: ExtensionAPI) {
   let refresher: Refresher | null = null;
   let syncMode: SyncAction["mode"] = "on-demand";
   let staleAfterMs = DEFAULT_STALE_AFTER_MS;
+  // Withdraws this session's tool context from the sub-agents (subagent-share.ts).
+  let withdrawToolContext: (() => void) | null = null;
 
   // Track one-shot timers so shutdown can clear them. Without this, deferred
   // callbacks fire after teardown, touch ctx.ui, and hit assertActive() —
@@ -237,6 +240,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    // An in-process sub-agent answers its tools from the main session's index (see
+    // subagent-share.ts): no index, worker, sync or primer of its own.
+    if (isSubagentSession(ctx.sessionManager.getSessionId?.())) {
+      toolCtx = forwardingToolContext();
+      return;
+    }
     sessionCwd = ctx.cwd;
     try {
       currentConfig = loadConfig(sessionCwd);
@@ -270,6 +279,7 @@ export default function (pi: ExtensionAPI) {
     // it precedes the first prompt, e.g. with `pi -p`) never blocks pi's
     // event loop; the cap bounds how long startup waits on it. With the primer
     // disabled there is nothing to wait for, so session_start returns at once.
+    withdrawToolContext = publishMainToolContext(ownToolCtx);
     const primerDone = startIndex(currentConfig, ctx, syncAction, initialAction);
     if (currentConfig?.primer?.enabled === false) return;
     await Promise.race([
@@ -475,6 +485,8 @@ export default function (pi: ExtensionAPI) {
   async function shutdown(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
+    withdrawToolContext?.();
+    withdrawToolContext = null;
     if (syncTimer) {
       clearInterval(syncTimer);
       syncTimer = null;
@@ -699,12 +711,14 @@ export default function (pi: ExtensionAPI) {
   // Shared tool runtime context
   // ------------------------------------------------------------------
 
-  const toolCtx: ToolRuntimeContext = {
+  const ownToolCtx: ToolRuntimeContext = {
     getUsableIndex: usableIndex,
     isWarming: () => indexState === "warming",
     refreshBeforeAnswer,
     getAllowedRoots: () => getAllowedSessionRoots(currentConfig),
   };
+  // Replaced at session_start in a sub-agent session by the main session's context.
+  let toolCtx: ToolRuntimeContext = ownToolCtx;
 
   // ------------------------------------------------------------------
   // Tool: session_search

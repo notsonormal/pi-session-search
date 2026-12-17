@@ -84,6 +84,7 @@ from the index as it is (with a note) while the refresh finishes in the backgrou
 - **Periodic sync instead of on demand**: `{ "sync": { "interval": 900000 } }` (every 15 min)
 - **Fresher on-demand results**: `{ "sync": { "staleAfter": 10000 } }` (refresh if older than 10 s)
 - **Defer startup sync**: `{ "sync": { "initialDelay": 3000 } }` (wait 3 seconds)
+- **In-process sub-agents** (pi-inline-subagents) share the main session's index: they get the three tools, but open no index and run no sync or primer. `disableForChild` does not apply to them.
 - **Auto-disable in children**: `{ "sync": { "disableForChild": true } }`
 
 ### OpenAI-compatible providers
