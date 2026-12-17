@@ -2859,6 +2859,32 @@ ${pending}` : "";
   return textResult(output, { file: filePath }, output.startsWith("Error reading session:"));
 }
 
+// src/subagent-share.ts
+var SUBAGENT_SESSION_IDS = /* @__PURE__ */ Symbol.for("pi.subagentSessionIds");
+var MAIN_TOOL_CONTEXT = /* @__PURE__ */ Symbol.for("pi-session-search.mainToolContext");
+var slots = () => globalThis;
+function isSubagentSession(sessionId) {
+  return sessionId !== void 0 && slots()[SUBAGENT_SESSION_IDS]?.has(sessionId) === true;
+}
+function publishMainToolContext(context) {
+  slots()[MAIN_TOOL_CONTEXT] = context;
+  return () => {
+    if (slots()[MAIN_TOOL_CONTEXT] === context) delete slots()[MAIN_TOOL_CONTEXT];
+  };
+}
+function mainToolContext() {
+  return slots()[MAIN_TOOL_CONTEXT];
+}
+var NO_MAIN_INDEX = "Session index unavailable: the main session has no open index.";
+function forwardingToolContext() {
+  return {
+    getUsableIndex: () => mainToolContext()?.getUsableIndex() ?? NO_MAIN_INDEX,
+    isWarming: () => mainToolContext()?.isWarming() ?? false,
+    refreshBeforeAnswer: async () => await mainToolContext()?.refreshBeforeAnswer() ?? "",
+    getAllowedRoots: () => mainToolContext()?.getAllowedRoots() ?? []
+  };
+}
+
 // src/index.ts
 import { existsSync as existsSync5 } from "node:fs";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -2889,6 +2915,7 @@ function index_default(pi) {
   let refresher = null;
   let syncMode = "on-demand";
   let staleAfterMs = DEFAULT_STALE_AFTER_MS;
+  let withdrawToolContext = null;
   const pendingTimers = /* @__PURE__ */ new Set();
   let shuttingDown = false;
   function scheduleTimer(fn, ms) {
@@ -2975,6 +3002,10 @@ ${lines.join("\n")}
     }
   }
   pi.on("session_start", async (_event, ctx) => {
+    if (isSubagentSession(ctx.sessionManager.getSessionId?.())) {
+      toolCtx = forwardingToolContext();
+      return;
+    }
     sessionCwd = ctx.cwd;
     try {
       currentConfig = loadConfig(sessionCwd);
@@ -2996,6 +3027,7 @@ ${lines.join("\n")}
       initialAction = { skip: true };
       ctx.ui.notify("session-search: sync auto-disabled (child process detected)", "info");
     }
+    withdrawToolContext = publishMainToolContext(ownToolCtx);
     const primerDone = startIndex(currentConfig, ctx, syncAction, initialAction);
     if (currentConfig?.primer?.enabled === false) return;
     await Promise.race([
@@ -3147,6 +3179,8 @@ ${lines.join("\n")}
   async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
+    withdrawToolContext?.();
+    withdrawToolContext = null;
     if (syncTimer) {
       clearInterval(syncTimer);
       syncTimer = null;
@@ -3334,12 +3368,13 @@ ${lines.join("\n")}
       }
     }
   });
-  const toolCtx = {
+  const ownToolCtx = {
     getUsableIndex: usableIndex,
     isWarming: () => indexState === "warming",
     refreshBeforeAnswer,
     getAllowedRoots: () => getAllowedSessionRoots(currentConfig)
   };
+  let toolCtx = ownToolCtx;
   pi.registerTool({
     name: "session_search",
     label: "Session Search",

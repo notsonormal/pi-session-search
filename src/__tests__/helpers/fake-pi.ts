@@ -89,6 +89,40 @@ export function createFakeHost(
   };
 }
 
+/**
+ * A second copy of the extension in the same process, as an in-process
+ * sub-agent session gets it. It touches no files: its tools must answer from
+ * the main session's index.
+ */
+export function createFakeSubagent(extension: (pi: any) => void, sessionId: string) {
+  const handlers = new Map<string, (event: any, ctx: any) => Promise<void> | void>();
+  const tools = new Map<string, any>();
+  const commands = new Map<string, any>();
+  const sent: { message: any; options: any }[] = [];
+  const notes: string[] = [];
+  extension({
+    on: (event: string, fn: any) => handlers.set(event, fn),
+    registerTool: (t: any) => tools.set(t.name, t),
+    registerCommand: (name: string, c: any) => commands.set(name, c),
+    sendMessage: (message: any, options: any) => sent.push({ message, options }),
+  });
+  const ctx = {
+    cwd: "/tmp/child-cwd-that-does-not-exist",
+    hasUI: true,
+    ui: { notify: (m: string) => notes.push(m), setStatus: () => {} },
+    sessionManager: { getEntries: () => [], getSessionId: () => sessionId },
+  };
+  return {
+    sent,
+    notes,
+    toolNames: () => [...tools.keys()],
+    start: async () => handlers.get("session_start")!({ type: "session_start", reason: "startup" }, ctx),
+    shutdown: async () => handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx),
+    tool: async (name: string, params: Record<string, unknown>) =>
+      (await tools.get(name).execute("call", params)).content[0].text as string,
+  };
+}
+
 /** Poll a tool until its text no longer carries the warming note. */
 export async function untilWarm(host: FakeHost, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs;
